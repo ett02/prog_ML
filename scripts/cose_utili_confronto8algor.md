@@ -450,3 +450,5 @@ print("Archivio pronto per il download:", zip_path)
 - **Prima verifica**: lancia tutte e 4 le celle con la configurazione `MNIST` di default (ci mette pochi minuti) per assicurarti che l'intera pipeline giri liscia.
 - **Esperimenti lunghi (es. CIFAR-10 + ResNet)**: modifica i parametri in Cella 2 e usa **Save Version → Save & Run All** in alto a destra su Kaggle, così gira in background e alla fine trovi `/kaggle/working/results_all.zip` e tutti i PDF salvati permanentemente nella scheda **Output** della versione.
 - **Accumulare più dataset**: se riesegui Cella 2 cambiando `DATA = 'CIFAR10'` senza cancellare `/kaggle/working/results`, i nuovi risultati si aggiungeranno ai precedenti e Cella 3 produrrà anche le matrici e le CDF aggregate complessive!
+
+

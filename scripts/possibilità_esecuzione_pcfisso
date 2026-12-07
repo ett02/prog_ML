@@ -1,0 +1,24 @@
+**Sì, è assolutamente possibile — e su Linux la tua RX 6800 XT va anche molto più forte di una T4 di Kaggle!**
+
+Ecco perché e come funziona (senza toccare nulla sul tuo PC):
+
+### 1. Compatibilità col codice (`.cuda()` funziona lo stesso!)
+Sei su **Linux** e la **RX 6800 XT** (chip Navi 21, architettura `gfx1030`) è **supportata ufficialmente da PyTorch tramite AMD ROCm**:
+- Installando la versione **ROCm** di PyTorch in un virtual environment, PyTorch mappa automaticamente tutte le API CUDA su ROCm/HIP.
+- Significa che `torch.cuda.is_available()` restituisce `True` e **tutte le chiamate `.cuda()` già scritte nella repository funzionano direttamente sulla tua scheda AMD** senza dover riscrivere il codice.
+- A differenza di schede come la 6700 XT o 6600 XT, la **6800 XT (`gfx1030`)** è supportata nativamente senza nemmeno bisogno di workaround come `HSA_OVERRIDE_GFX_VERSION`.
+
+### 2. Prestazioni rispetto alle T4 di Kaggle
+- **Potenza in FP32**: **~20.7 TFLOPS** (RX 6800 XT) contro **~8.1 TFLOPS** di una singola Tesla T4 (~2.5× più veloce) con **16 GB di VRAM** molto più rapidi (512 GB/s + Infinity Cache contro 320 GB/s).
+- **Lato CPU**: la tua CPU desktop è molto più veloce dei 4 vCPU virtualizzati di Kaggle, quindi tutta la parte su CPU (DataLoader + selezione `k-means++` di BADGE in NumPy) in locale va **2–4× più veloce**.
+- **2 processi insieme anche su 1 GPU**: su `MNIST` o `ResNet18` ogni processo usa meno di 0.5–1.5 GB di VRAM su 16 GB, quindi volendo puoi lanciare anche 2 run in parallelo sulla stessa 6800 XT, senza limiti di 12 ore o quote settimanali.
+
+### 3. Cosa servirebbe in pratica per usarla
+1. Avere attivo il driver Linux `amdgpu` con accesso a `/dev/kfd` (utente nei gruppi `render` e `video`).
+2. Creare un `venv` Python e installare i wheel ufficiali PyTorch con ROCm (che includono già dentro di sé le librerie runtime ROCm/MIOpen, senza dover installare per forza tutto lo stack ROCm di sistema), ad esempio:
+   ```bash
+   pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm6.2
+   ```
+3. Applicare in locale le stesse pulizie agli import legacy (`torchfile`, ecc.) che abbiamo messo nella Cella 1 di Kaggle.
+
+Quando e se vorrai provarci in locale, dimmelo e controlliamo in un attimo se il tuo sistema vede già `/dev/kfd` e configuriamo il `venv` senza sporcare nulla fuori dalla cartella!
