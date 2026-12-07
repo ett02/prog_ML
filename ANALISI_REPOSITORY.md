@@ -288,6 +288,104 @@ Round 2
 ...
 ```
 
+Prima di tutto un punto fondamentale sull'hardware di Kaggle: **così com'è scritto, il codice usa solo 1 delle due T4 per singola run**, perché chiama `.cuda()` senza `DataParallel`/`DDP`. Tuttavia puoi sfruttare entrambe le GPU lanciando **2 run diverse in parallelo** (es. due algoritmi o due repliche) con `CUDA_VISIBLE_DEVICES=0` e `CUDA_VISIBLE_DEVICES=1`, raddoppiando il throughput.
+
+La durata di una singola run varia moltissimo in base a **modello**, **dataset**, **`nQuery` / `nEnd` (numero di round)** e **algoritmo**, soprattutto perché [Strategy.train()](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/query_strategies/strategy.py#L48-L85) **resetta la rete da zero a ogni round** e addestra con `Adam(lr=1e-4)` e gradient clamping (`±0.1`) finché non raggiunge il **99% di training accuracy**.
+
+### Stime indicative per singola run (su 1× T4 di Kaggle, `--aug 0`)
+
+| Configurazione (`--data`, `--model`, `--alg`) | Parametri budget | Round | Tempo stimato (1 run) | Note principali |
+|---|---|---:|---|---|
+| **MNIST** + `mlp` + `badge` / `rand` / `marg` | `nQuery=100`, `nEnd=10000` | ~100 | **10 – 25 min** | Rete molto piccola (~100k param.), query veloce |
+| **MNIST** + `mlp` + `badge` | `nQuery=1000`, `nEnd=50000` | ~50 | **15 – 35 min** | Bottleneck lieve su `rv_discrete` in `badge` |
+| **CIFAR10 / SVHN** + `resnet` + `badge` | `nQuery=1000`, `nEnd=15000` (`--rounds 16`) | 15 | **15 – 35 min** | Ideale per test/progetti (dove l'AL fa la differenza) |
+| **CIFAR10** + `resnet` + `badge` | `nQuery=1000`, `nEnd=50000` (tutto il dataset) | 50 | **1.5 – 3.5 ore** | `ResNet18` nel repo è leggera (canali 16-32-64-128, ~0.7M param.), ma verso 30k–50k servono ~80–150 epoche/round |
+| **CIFAR10** + `resnet` + `badge` | `nQuery=100`, `nEnd=50000` | 500 | **15 – 30 ore** | **Sfora il limite di 12h di Kaggle**: ridurre `nEnd` (es. `5000–10000`) |
+| **CIFAR10** + `vgg` + `marg` / `coreset` | `nQuery=1000`, `nEnd=50000` | 50 | **4 – 8 ore** | VGG16 (~15M param.) è 3–5× più lenta di ResNet18 *(e `badge` crasha su `vgg` per il bug `self.clf.linear`)* |
+| **CIFAR10** + `resnet` + `bait` | `nQuery=1000`, `nEnd=50000` | 50 | **6 – 12+ ore** | La fase di query (`2K` forward + `K` pruning con Fisher) impiega minuti a round; alto uso VRAM (vicino ai 16 GB della T4, OOM probabile su `vgg`) |
+| Qualsiasi + `baseline` (k-DPP) | `nQuery=1000` | 50 | **Molte ore / impraticabile** | MCMC su matrici $1000 \times 1000$ in NumPy su CPU |
+
+---
+
+### Fattori che possono far esplodere i tempi
+1. **Data augmentation (`--aug 1` su CIFAR-10)**: il criterio `while accCurrent < 0.99` diventa molto difficile da soddisfare con crop/flip casuali su decine di migliaia di immagini; i tempi possono moltiplicarsi di 3–5× o bloccarsi in loop lunghissimi.
+2. **Dimensione del batch `nQuery` rispetto a `nEnd`**: passare da `nQuery=1000` a `nQuery=100` a parità di `nEnd` fa **10× più round** (e quindi ~10× più training completi da zero).
+3. **Collo di bottiglia CPU in `badge_sampling.py`**: alla riga 70 di [badge_sampling.py](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/query_strategies/badge_sampling.py#L70-L71), `stats.rv_discrete(...)` viene ricostruito da zero a ogni campione estratto nel batch (~10–20s/round con `nQuery=1000`, ~2–3 min/round con `nQuery=10000`).
+
+### Consigli pratici per Kaggle (limite 12h/sessione, ~30h/settimana)
+- **Sfrutta le 2 T4 in parallelo** lanciando due esperimenti insieme in una cella bash:
+  ```bash
+  CUDA_VISIBLE_DEVICES=0 python run.py --model resnet --data CIFAR10 --nQuery 1000 --nEnd 20000 --alg badge > out_badge.txt 2>&1 &
+  CUDA_VISIBLE_DEVICES=1 python run.py --model resnet --data CIFAR10 --nQuery 1000 --nEnd 20000 --alg rand  > out_rand.txt  2>&1 &
+  wait
+  ```
+- **Fai prima un dry-run veloce** con `--rounds 4` (~2–5 minuti) per misurare il tempo reale per round e verificare prima i piccoli fix d'ambiente su Kaggle (in particolare rimuovere `import torchfile` e gli import interni di `sklearn` non usati in [badge_sampling.py](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/query_strategies/badge_sampling.py) e [bait_sampling.py](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/query_strategies/bait_sampling.py)).
+- Se vuoi velocizzare senza cambiare la logica: sostituire `stats.rv_discrete` in [badge_sampling.py](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/query_strategies/badge_sampling.py#L70-L71) con `np.random.choice(len(Ddist), p=Ddist)` e portare `num_workers` a `2` nei loader di [run.py](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/run.py#L61-L82).
+
+Se hai già in mente una configurazione precisa (dataset, modello, algoritmo e budget), posso darti una stima ancora più mirata e dirti se conviene ottimizzare qualche pezzo prima di lanciarla.
+
+[scripts/agg_results.py](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/agg_results.py) **non velocizza il training**, ma ti fa risparmiare moltissimo tempo nella fase di **analisi e creazione dei grafici per la relazione**: invece di fare grafici a mano per ogni esperimento, legge automaticamente tutti i file `output.txt` delle tue run e genera in un colpo solo i PDF pronti stile paper:
+- **Learning curves** (accuratezza media ± errore standard al variare del numero di etichette, sia `full` che `highlight`);
+- **Matrici di confronto statistico** (`comp_matrix_*.pdf`, t-test a coppie con $p < 0.05$ tra tutti gli algoritmi);
+- **CDF dell'errore normalizzato** (`cdf_*.pdf`, confronto rispetto a `rand`);
+- **Count plots** (`count_*.pdf`, per controllare al volo quante repliche hai completato per ogni configurazione).
+
+---
+
+### Come impostare il flusso di lavoro per sfruttarlo al massimo
+
+#### 1. Salva sempre l'output delle run su file (già nel formato atteso)
+Quando lanci le run su Kaggle (anche **2 in parallelo sulle due T4**), salva sempre lo `stdout` dentro una struttura di cartelle compatibile con lo script:
+
+```text
+/kaggle/working/results/
+├── pull_list.txt                                      # contiene: run_1 \n run_2
+├── run_1/                                             # replica 1
+│   ├── expt_result_CIFAR10_badge_1000_rn_1/output.txt
+│   ├── expt_result_CIFAR10_rand_1000_rn_1/output.txt
+│   └── expt_result_CIFAR10_coreset_1000_rn_1/output.txt
+└── run_2/                                             # replica 2 (servono >=2 repliche per i t-test)
+    ├── expt_result_CIFAR10_badge_1000_rn_2/output.txt
+    └── ...
+```
+
+Esempio pratico su Kaggle (2 T4 in parallelo che scrivono già nei path giusti):
+```bash
+%%bash
+cd /kaggle/working/badge
+mkdir -p ../results/run_1/expt_result_CIFAR10_badge_1000_rn_1
+mkdir -p ../results/run_1/expt_result_CIFAR10_rand_1000_rn_1
+
+CUDA_VISIBLE_DEVICES=0 python run.py --model resnet --nQuery 1000 --nStart 100 --nEnd 20000 --data CIFAR10 --alg badge > ../results/run_1/expt_result_CIFAR10_badge_1000_rn_1/output.txt 2>&1 &
+CUDA_VISIBLE_DEVICES=1 python run.py --model resnet --nQuery 1000 --nStart 100 --nEnd 20000 --data CIFAR10 --alg rand  > ../results/run_1/expt_result_CIFAR10_rand_1000_rn_1/output.txt  2>&1 &
+wait
+```
+
+#### 2. Lancia lo script per generare tutti i grafici
+```bash
+# Prima volta (ovr_cache=1 legge i .txt e crea cache.p)
+python scripts/agg_results.py results pull_list.txt output_figs 1 0
+
+# Volte successive (ovr_cache=0 carica subito da cache.p)
+python scripts/agg_results.py results pull_list.txt output_figs 0 0
+```
+
+---
+
+### Attenzione: 5 dettagli/bug in `scripts/agg_results.py` da sapere prima di lanciarlo
+Guardando il codice di [scripts/agg_results.py](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/agg_results.py), così com'è **non parte subito** senza qualche piccolo ritocco:
+
+1. **Manca `param_utils.py`** ([riga 7](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/agg_results.py#L7)): importa `param_to_str_fn`, `param_to_str_t`, `t_fn`, ma il file non è presente nella repo (vanno ricreate quelle 3 piccole funzioni).
+2. **Trappola nella regex delle cartelle** ([riga 66](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/agg_results.py#L66)): usa `"_.*_(.*)_(.*)_(\d+)_([^_]*)_"` che pretende un **underscore dopo il nome del modello** (es. `expt_result_CIFAR10_badge_1000_rn_1/output.txt`, **non** `..._rn/output.txt` come scritto in [scripts/readme.md](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/readme.md)).
+3. **Vincoli hardcoded su nomi e parametri**:
+   - Si aspetta `rn` (non `resnet`) per le matrici/CDF ([riga 228](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/agg_results.py#L228));
+   - Richiede `--nStart 100` ([riga 51](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/agg_results.py#L51): scarta ogni riga con `(samples - 100) % nQuery != 0`);
+   - Richiede sempre almeno una run di `rand` per calcolare le CDF, i tagli `highlight` e i checkpoint delle matrici;
+   - Non include `bait` nei dizionari `algs`/`name_dict`/`color_dict` ([riga 506](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/agg_results.py#L506)).
+4. **Repliche minime**: i t-test nelle matrici di confronto girano solo se hai **almeno 2 repliche** (`run_1`, `run_2`, ...) per algoritmo ([riga 299](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/agg_results.py#L299)).
+5. **Compatibilità `pandas`/`matplotlib` recenti**: lo script è del 2020 e usa sintassi datate (es. `groupby(['Alg'])`, `figlegend.legend(..., 'center')`) che sulle versioni moderne danno errore.
+
+Se vuoi, posso sistemare subito [scripts/agg_results.py](file:///home/ettore/Documenti/appunti_uni_secondo_anno/machine_L/repo_prog_ml/badge/scripts/agg_results.py) e creare `scripts/param_utils.py` (aggiungendo supporto per `bait`, `resnet`, `pandas`/`matplotlib` moderni e regex pulita), così ti basta raccogliere i `.txt` da Kaggle e generare tutti i grafici con un solo comando. Vuoi che lo faccia?
 ---
 
 ## 6. Bug Noti, Criticità e Limitazioni Tecniche
