@@ -161,6 +161,7 @@ os.chdir('/kaggle/working')
 subprocess.run([
     'python', '/kaggle/working/prog_ML/cosine_badge/analyze_cosine_badge.py',
     '--results_dir', '/kaggle/working/cosine_results',
+    '--focus_alpha', 'auto',   # 'auto' confronta 1-vs-1 il miglior alpha contro k-means++ originale (oppure metti es. '2.0')
     '--make_zip', '1'
 ], check=True)
 
@@ -169,6 +170,11 @@ display(FileLink('cosine_results_all.zip'))
 
 print("\n=== TABELLA RIASSUNTIVA ===")
 display(pd.read_csv('/kaggle/working/cosine_results/summary_table.csv'))
+
+delta_csv = '/kaggle/working/cosine_results/delta_vs_original_summary.csv'
+if os.path.exists(delta_csv):
+    print("\n=== GUADAGNO / DIFFERENZA RISPETTO AL k-means++ ORIGINALE (punti %) ===")
+    display(pd.read_csv(delta_csv))
 
 for png in sorted(glob.glob('/kaggle/working/cosine_results/figures/*.png')):
     print("\n" + "=" * 70)

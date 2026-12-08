@@ -336,10 +336,148 @@ def plot_alpha_ablation(summary, figs_dir):
         _save_both(fig, figs_dir, f"4_alpha_ablation_{data}_{model}")
 
 
+def plot_direct_1vs1_vs_original(df, summary, figs_dir, results_dir, focus_alpha='auto'):
+    """
+    Grafico 6 + CSV dedicati al confronto diretto 1-vs-1 tra il k-means++ euclideo
+    originale del progetto e la variante Cosine-BADGE:
+      - Pannello 1: Learning curve 1-vs-1 Test Accuracy (Originale vs Cosine alpha*)
+      - Pannello 2: Guadagno/perdita round-per-round Delta Accuracy in punti %
+      - Pannello 3: Delta AULC e Delta Final Accuracy (in punti %) di tutti gli alpha rispetto all'Originale
+    """
+    delta_summary_rows = []
+
+    for (data, model, nq), g_sum in summary.groupby(['data', 'model', 'nQuery']):
+        euc_rows = g_sum[g_sum['variant'] == 'euclidean']
+        cos_rows = g_sum[g_sum['variant'] == 'cosine'].sort_values('alpha')
+        if len(euc_rows) == 0 or len(cos_rows) == 0:
+            continue
+
+        euc_base = euc_rows.iloc[0]
+        for _, cr in cos_rows.iterrows():
+            delta_summary_rows.append({
+                'data': data,
+                'model': model,
+                'nQuery': int(nq),
+                'tag': cr['tag'],
+                'alpha': float(cr['alpha']),
+                'orig_final_acc': float(euc_base['final_acc_mean']),
+                'cos_final_acc': float(cr['final_acc_mean']),
+                'delta_final_acc_pp': float((cr['final_acc_mean'] - euc_base['final_acc_mean']) * 100.0),
+                'delta_final_f1_pp': float((cr['final_f1_mean'] - euc_base['final_f1_mean']) * 100.0),
+                'orig_AULC': float(euc_base['AULC_mean']),
+                'cos_AULC': float(cr['AULC_mean']),
+                'delta_AULC_pp': float((cr['AULC_mean'] - euc_base['AULC_mean']) * 100.0),
+                'delta_max_nb_cos_sim': float(cr['max_nb_cos_sim'] - euc_base['max_nb_cos_sim']),
+            })
+
+        # Seleziona l'alpha protagonista per il confronto 1-vs-1 round per round
+        if focus_alpha != 'auto':
+            target_a = float(focus_alpha)
+            idx_closest = (cos_rows['alpha'] - target_a).abs().idxmin()
+            best_cos = cos_rows.loc[idx_closest]
+            sel_note = f"\u03b1={best_cos['alpha']:g}"
+        else:
+            best_cos = cos_rows.sort_values(['AULC_mean', 'final_acc_mean'], ascending=False).iloc[0]
+            sel_note = f"miglior \u03b1={best_cos['alpha']:g}"
+
+        g_df = df[(df['data'] == data) & (df['model'] == model) & (df['nQuery'] == nq)]
+        euc_curve = (
+            g_df[g_df['variant'] == 'euclidean']
+            .groupby('n_labeled')[['test_acc', 'f1_macro']]
+            .agg(['mean', 'std', 'count'])
+        )
+        cos_curve = (
+            g_df[g_df['tag'] == best_cos['tag']]
+            .groupby('n_labeled')[['test_acc', 'f1_macro']]
+            .agg(['mean', 'std', 'count'])
+        )
+
+        common_n = sorted(set(euc_curve.index).intersection(set(cos_curve.index)))
+        if not common_n:
+            continue
+
+        e_mean = euc_curve.loc[common_n, ('test_acc', 'mean')].values
+        e_se = (euc_curve.loc[common_n, ('test_acc', 'std')].fillna(0.0) /
+                np.sqrt(euc_curve.loc[common_n, ('test_acc', 'count')])).values
+        c_mean = cos_curve.loc[common_n, ('test_acc', 'mean')].values
+        c_se = (cos_curve.loc[common_n, ('test_acc', 'std')].fillna(0.0) /
+                np.sqrt(cos_curve.loc[common_n, ('test_acc', 'count')])).values
+        delta_pp = (c_mean - e_mean) * 100.0
+
+        e_f1 = euc_curve.loc[common_n, ('f1_macro', 'mean')].values
+        c_f1 = cos_curve.loc[common_n, ('f1_macro', 'mean')].values
+
+        suffix = f"{data}_{model}_q{nq}"
+        round_cmp_df = pd.DataFrame({
+            'n_labeled': common_n,
+            'acc_kmeanspp_original': e_mean,
+            'acc_cosine': c_mean,
+            'delta_acc_pp': delta_pp,
+            'f1_kmeanspp_original': e_f1,
+            'f1_cosine': c_f1,
+            'delta_f1_pp': (c_f1 - e_f1) * 100.0,
+        })
+        round_cmp_df.to_csv(os.path.join(results_dir, f"delta_1vs1_{suffix}.csv"), index=False)
+
+        fig, axes = plt.subplots(1, 3, figsize=(18, 5.3))
+
+        # Pannello 1: Curva 1-vs-1 Test Accuracy
+        axes[0].plot(common_n, e_mean, 'k--s', linewidth=2.3, markersize=5,
+                     label='BADGE k-means++ Originale (Euclidea)')
+        axes[0].fill_between(common_n, e_mean - e_se, e_mean + e_se, color='black', alpha=0.12)
+        axes[0].plot(common_n, c_mean, 'o-', color='#1f77b4', linewidth=2.4, markersize=5,
+                     label=f"Cosine-BADGE ({sel_note})")
+        axes[0].fill_between(common_n, c_mean - c_se, c_mean + c_se, color='#1f77b4', alpha=0.18)
+        axes[0].set_title(f"Confronto 1-vs-1 Accuracy ({sel_note})")
+        axes[0].set_xlabel('# Etichette acquisite')
+        axes[0].set_ylabel('Test Accuracy')
+        axes[0].grid(True, linestyle='--', alpha=0.5)
+        axes[0].legend(fontsize=9)
+
+        # Pannello 2: Delta Accuracy round per round
+        x_idx = np.arange(len(common_n))
+        bar_cols = ['#2ca02c' if d >= 0 else '#d62728' for d in delta_pp]
+        axes[1].bar(x_idx, delta_pp, color=bar_cols, edgecolor='black', alpha=0.86)
+        axes[1].axhline(0.0, color='black', linewidth=1.1)
+        step_lbl = max(1, len(common_n) // 10)
+        axes[1].set_xticks(x_idx[::step_lbl])
+        axes[1].set_xticklabels([str(common_n[i]) for i in range(0, len(common_n), step_lbl)], rotation=35, ha='right')
+        axes[1].set_title(f"\u0394 Accuracy per Round: Cosine ({sel_note}) \u2212 Originale")
+        axes[1].set_xlabel('# Etichette acquisite')
+        axes[1].set_ylabel('\u0394 Accuracy (punti percentuali %)')
+        axes[1].grid(True, axis='y', linestyle='--', alpha=0.5)
+
+        # Pannello 3: Guadagno/perdita di TUTTI gli alpha rispetto all'Originale
+        a_labels = [f"\u03b1={a:g}" for a in cos_rows['alpha']]
+        d_aulc = (cos_rows['AULC_mean'].values - float(euc_base['AULC_mean'])) * 100.0
+        d_facc = (cos_rows['final_acc_mean'].values - float(euc_base['final_acc_mean'])) * 100.0
+        xa = np.arange(len(a_labels))
+        w = 0.36
+        axes[2].bar(xa - w / 2, d_aulc, width=w, color='#1f77b4', edgecolor='black', label='\u0394 AULC (punti %)')
+        axes[2].bar(xa + w / 2, d_facc, width=w, color='#ff7f0e', edgecolor='black', label='\u0394 Final Acc (punti %)')
+        axes[2].axhline(0.0, color='black', linestyle='--', linewidth=1.2, label='Baseline k-means++ Originale (0%)')
+        axes[2].set_xticks(xa)
+        axes[2].set_xticklabels(a_labels)
+        axes[2].set_title("Variazione vs k-means++ Originale al variare di \u03b1")
+        axes[2].set_xlabel("Valore di \u03b1")
+        axes[2].set_ylabel("Differenza rispetto all'Originale (punti %)")
+        axes[2].grid(True, axis='y', linestyle='--', alpha=0.5)
+        axes[2].legend(fontsize=8.5)
+
+        fig.suptitle(f"Confronto Diretto: BADGE k-means++ Originale vs Modifica Coseno ({data}, {model}, nQuery={nq})",
+                     fontsize=13.5)
+        fig.tight_layout()
+        _save_both(fig, figs_dir, f"6_confronto_1vs1_originale_vs_cosine_{suffix}")
+
+    return pd.DataFrame(delta_summary_rows)
+
+
 def main():
     p = argparse.ArgumentParser(description='Analisi comparativa BADGE Euclideo vs Weighted Cosine BADGE')
     p.add_argument('--results_dir', type=str, default=_DEFAULT_RESULTS_DIR,
                    help='Cartella contenente le sottocartelle degli esperimenti con metrics.csv')
+    p.add_argument('--focus_alpha', type=str, default='auto',
+                   help="Valore di alpha per il grafico 1-vs-1 contro l'originale ('auto' sceglie il miglior AULC, oppure es. '2.0')")
     p.add_argument('--make_zip', type=int, default=1 if _ON_KAGGLE else 0,
                    help='Se 1, crea anche un archivio .zip con tutti i CSV e grafici')
     opts = p.parse_args()
@@ -368,6 +506,11 @@ def main():
 
     plot_per_setting(df, summary, figs_dir)
     plot_alpha_ablation(summary, figs_dir)
+    delta_df = plot_direct_1vs1_vs_original(df, summary, figs_dir, opts.results_dir, focus_alpha=opts.focus_alpha)
+    if len(delta_df) > 0:
+        delta_df.to_csv(os.path.join(opts.results_dir, 'delta_vs_original_summary.csv'), index=False)
+        print("\n=== DIFFERENZE (IN PUNTI %) RISPETTO A BADGE k-means++ ORIGINALE ===")
+        print(delta_df.to_string(index=False, float_format=lambda v: f"{v:+.3f}" if isinstance(v, float) else str(v)))
 
     generated = sorted(glob.glob(os.path.join(figs_dir, '*.pdf')))
     print(f"\nGenerati {len(generated)} grafici (in PDF + PNG) in: {figs_dir}")
