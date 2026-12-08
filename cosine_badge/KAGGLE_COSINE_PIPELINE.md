@@ -1,14 +1,21 @@
 # Pipeline Kaggle (2× GPU T4) — BADGE Base vs Weighted Cosine BADGE ($\alpha$-BADGE)
 
-Tutte le celle usano direttamente la tua repository clonata in **`/kaggle/working/prog_ML`**, salvando dataset e risultati **fuori** dalla cartella Git (`/kaggle/working/data` e `/kaggle/working/cosine_results`), così ogni `git pull` funziona sempre senza conflitti e **non serve più alcuna patch manuale** sui file.
+Tutte le celle usano la tua repository clonata in **`/kaggle/working/prog_ML`**, con:
+- **Dataset temporanei** in `/tmp/badge_data` (fuori da `/kaggle/working`, così non intasano il pannello Output di Kaggle);
+- **Risultati e grafici** in `/kaggle/working/cosine_results` e archivio `/kaggle/working/cosine_results_all.zip`;
+- **Working directory del notebook mantenuta sempre in `/kaggle/working`** (niente `%cd`), così a fine Cella 3 compare un **link blu cliccabile diretto (`FileLink`)** per scaricare subito lo `.zip` completo sul tuo PC con un click!
 
-> **Impostazioni Kaggle (Session options):** Accelerator = **GPU T4 x2**, Internet = **ON**.
+> **Impostazioni Kaggle (Session options):** Accelerator = **GPU T4 x2**, Internet = **ON**.  
+> **Consiglio importante:** se lanci una run lunga e ti allontani dal PC, usa **Save Version → Save & Run All** in alto a destra (altrimenti dopo ~40–60 min di inattività Kaggle spegne la *Draft Session* e svuota `/kaggle/working`, lasciando solo le immagini già stampate nella pagina!).
 
 ---
 
-## Cella 1 — Clone / Pull della repository in `/kaggle/working/prog_ML`
+## Cella 1 — Clone / Pull della repository in `/kaggle/working/prog_ML` (senza `%cd`)
 ```python
 import os, subprocess
+
+# Mantiene la working directory del notebook in /kaggle/working (necessario per i link di download!)
+os.chdir('/kaggle/working')
 
 REPO_URL = 'https://github.com/ett02/prog_ML.git'
 REPO_DIR = '/kaggle/working/prog_ML'
@@ -18,38 +25,39 @@ if not os.path.exists(REPO_DIR):
 else:
     subprocess.run(['git', '-C', REPO_DIR, 'pull'], check=True)
 
-%cd /kaggle/working/prog_ML
-!git log -n 2 --oneline
+subprocess.run(['git', '-C', REPO_DIR, 'log', '-n', '2', '--oneline'], check=True)
 ```
 
 ---
 
-## Cella 2 — Lancio parallelo sulle 2× Tesla T4 (BADGE Euclideo vs Cosine al variare di $\alpha$)
-*(Tutte le varianti con la stessa replica `rep` usano automaticamente lo stesso seed iniziale al Round 0, così partono dagli **stessi identici 100 punti etichettati** e ogni differenza dal Round 1 in poi dipende solo da Distanza Euclidea vs Distanza Coseno Pesata!)*
+## Cella 2 — Lancio parallelo sulle 2× Tesla T4 (veloce con tensori pre-normalizzati)
+*(Tutte le varianti con la stessa replica `rep` usano lo stesso seed iniziale al Round 0, così partono dagli **stessi identici 100 punti etichettati**.)*
 
 ```python
 import os, sys, time, subprocess, torch
 
+os.chdir('/kaggle/working')
 REPO_DIR    = '/kaggle/working/prog_ML'
-DATA_DIR    = '/kaggle/working/data'
+DATA_DIR    = '/tmp/badge_data'                 # In /tmp per tenere pulito /kaggle/working!
 RESULTS_DIR = '/kaggle/working/cosine_results'
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 # ===== CONFIGURAZIONE STUDIO SU ALPHA =====
-DATA         = 'FashionMNIST'          # 'FashionMNIST' (consigliato), 'MNIST', 'CIFAR10', 'SVHN'
-MODEL        = 'mlp'                   # 'mlp' (per MNIST/FashionMNIST), 'resnet' o 'vgg' (per CIFAR10/SVHN)
+DATA         = 'FashionMNIST'          # 'FashionMNIST', 'MNIST', 'CIFAR10', 'SVHN'
+MODEL        = 'mlp'                   # 'mlp' (MNIST/FashionMNIST), 'resnet' o 'vgg' (CIFAR10/SVHN)
 N_START      = 100
-N_QUERIES    = [100, 500]              # Confronta batch piccolo vs batch grande (o metti solo [100])
-N_END        = 2600                    # Budget finale etichette (es. 2600 per FashionMNIST, 10100 per CIFAR10)
+N_QUERIES    = [100, 500]              # Confronta batch piccolo vs batch grande
+N_END        = 2600                    # Budget finale etichette
 ALPHAS       = [0.0, 0.5, 1.0, 2.0, 4.0, 8.0]
-FIRST_CENTER = 'prob'                  # 'prob' (P1 ~ ||g_x||^alpha) oppure 'argmax'
-REPS         = 2                       # Numero di repliche accoppiate (>= 2 per barre d'errore)
+FIRST_CENTER = 'prob'                  # 'prob' oppure 'argmax'
+REPS         = 2                       # Numero di repliche accoppiate
 LR           = 1e-3 if MODEL == 'mlp' else 1e-4
 AUG          = 0
+MAX_EPOCHS   = 300
+PATIENCE     = 50
 # ==========================================
 
-# Pre-scarica il dataset una sola volta prima dei processi paralleli
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 from dataset import get_dataset
@@ -61,7 +69,6 @@ assert n_gpus >= 1, "Nessuna GPU attiva! Seleziona GPU T4 x2 su Kaggle."
 gpu_ids = list(range(n_gpus))
 print(f"GPU rilevate ({n_gpus}): {[torch.cuda.get_device_name(i) for i in gpu_ids]}", flush=True)
 
-# Costruisce la coda dei job: per ogni nQuery e replica, esegue BADGE Base + tutti gli alpha
 jobs = []
 for nq in N_QUERIES:
     for rep in range(1, REPS + 1):
@@ -75,9 +82,7 @@ active = {}
 failed = []
 
 def launch_job(gpu_id, job):
-    tag = job['tag']
-    nq = job['nQuery']
-    rep = job['rep']
+    tag, nq, rep = job['tag'], job['nQuery'], job['rep']
     out_dir = os.path.join(RESULTS_DIR, f"{DATA}_{MODEL}_q{nq}_{tag}_rep{rep}")
     os.makedirs(out_dir, exist_ok=True)
     log_path = os.path.join(out_dir, 'output.txt')
@@ -96,6 +101,8 @@ def launch_job(gpu_id, job):
         '--nEnd', str(N_END),
         '--lr', str(LR),
         '--aug', str(AUG),
+        '--max_epochs', str(MAX_EPOCHS),
+        '--patience', str(PATIENCE),
         '--rep', str(rep),
     ]
     if job['variant'] == 'cosine':
@@ -117,7 +124,7 @@ while idx < len(jobs) or active:
             active[g] = launch_job(g, jobs[idx])
             idx += 1
 
-    time.sleep(4)
+    time.sleep(3)
 
     for g in list(active.keys()):
         proc, fh, name, log_path, t0 = active[g]
@@ -137,18 +144,31 @@ while idx < len(jobs) or active:
                 with open(log_path) as f:
                     print(''.join(f.readlines()[-15:]), flush=True)
 
-print(f"\nCompletati {len(jobs) - len(failed)}/{len(jobs)} job. Risultati in: {RESULTS_DIR}")
+print(f"\nCompletati {len(jobs) - len(failed)}/{len(jobs)} job. Cartelle create in {RESULTS_DIR}: {len(os.listdir(RESULTS_DIR))}")
 ```
 
 ---
 
-## Cella 3 — Analisi, Tabella Riassuntiva, Visualizzazione dei 5 Grafici e `.zip`
+## Cella 3 — Analisi, Link Diretto di Download `.zip`, Tabella HTML e Grafici
 ```python
-%cd /kaggle/working/prog_ML
-!python cosine_badge/analyze_cosine_badge.py --results_dir /kaggle/working/cosine_results --make_zip 1
+import glob, os, subprocess
+import pandas as pd
+from IPython.display import FileLink, Image, display
 
-import glob
-from IPython.display import Image, display
+# Fondamentale restare in /kaggle/working affinché FileLink generi un link scaricabile!
+os.chdir('/kaggle/working')
+
+subprocess.run([
+    'python', '/kaggle/working/prog_ML/cosine_badge/analyze_cosine_badge.py',
+    '--results_dir', '/kaggle/working/cosine_results',
+    '--make_zip', '1'
+], check=True)
+
+print("\n=== SCARICA TUTTI I RISULTATI (CSV + PDF + PNG + LOG) CON UN CLICK QUI SOTTO ===")
+display(FileLink('cosine_results_all.zip'))
+
+print("\n=== TABELLA RIASSUNTIVA ===")
+display(pd.read_csv('/kaggle/working/cosine_results/summary_table.csv'))
 
 for png in sorted(glob.glob('/kaggle/working/cosine_results/figures/*.png')):
     print("\n" + "=" * 70)

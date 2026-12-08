@@ -39,8 +39,28 @@ import resnet
 import vgg
 
 _ON_KAGGLE = os.path.exists('/kaggle/working')
-_DEFAULT_DATA_PATH = '/kaggle/working/data' if _ON_KAGGLE else 'data'
+_DEFAULT_DATA_PATH = '/tmp/badge_data' if _ON_KAGGLE else 'data'
 _DEFAULT_OUT_ROOT = '/kaggle/working/cosine_results' if _ON_KAGGLE else 'cosine_results'
+
+
+class _FastTensorHandler(Dataset):
+    """Dataset veloce in memoria su tensori già normalizzati (evita PIL a ogni epoca)."""
+
+    def __init__(self, X, Y, transform=None):
+        self.X = X
+        self.Y = Y
+
+    def __getitem__(self, index):
+        return self.X[index], self.Y[index], index
+
+    def __len__(self):
+        return len(self.X)
+
+
+def _precompute_tensors(X, Y, raw_handler, transform):
+    ds = raw_handler(X, Y, transform=transform)
+    xs = [ds[i][0] for i in range(len(ds))]
+    return torch.stack(xs, dim=0)
 
 
 class _SafeGrayscaleHandler(Dataset):
@@ -88,7 +108,9 @@ def build_parser():
     p.add_argument('--rounds', type=int, default=0)
     p.add_argument('--aug', type=int, default=0)
     p.add_argument('--num_workers', type=int, default=0)
-    p.add_argument('--max_epochs', type=int, default=2000)
+    p.add_argument('--max_epochs', type=int, default=300)
+    p.add_argument('--patience', type=int, default=50,
+                   help='Early stopping se train acc >= 0.90 e non migliora per N epoche (0 disabilita)')
     return p
 
 
@@ -177,9 +199,17 @@ def main():
     if isinstance(X_te, torch.Tensor):
         X_te = X_te.numpy()
 
-    handler = _SafeGrayscaleHandler if opts.data == 'FashionMNIST' else get_handler(opts.data)
+    raw_handler = _SafeGrayscaleHandler if opts.data == 'FashionMNIST' else get_handler(opts.data)
     n_classes = int(len(np.unique(Y_tr.numpy())))
     dim = np.shape(X_tr)[1:]
+
+    # Se non c'è data augmentation casuale, pre-normalizza i tensori una sola volta (~15x più veloce)
+    if opts.aug == 0:
+        X_tr = _precompute_tensors(X_tr, Y_tr, raw_handler, args['transformTest'])
+        X_te = _precompute_tensors(X_te, Y_te, raw_handler, args['transformTest'])
+        handler = _FastTensorHandler
+    else:
+        handler = raw_handler
 
     class LinMod(nn.Module):
         def __init__(self, in_dim):
@@ -277,7 +307,7 @@ def main():
 
         # Round 0
         t0 = time.time()
-        epochs = strategy.train(verbose=False, max_epochs=opts.max_epochs)
+        epochs = strategy.train(verbose=False, max_epochs=opts.max_epochs, patience=opts.patience)
         tr_time = time.time() - t0
         acc, loss, prec, rec, f1, y_true, preds = evaluate_test()
         print(f"{int(idxs_lb.sum())}\ttesting accuracy {acc:.4f}\tf1 {f1:.4f}\tloss {loss:.4f}\tepochs {epochs}", flush=True)
@@ -310,7 +340,7 @@ def main():
             strategy.update(idxs_lb)
 
             t0 = time.time()
-            epochs = strategy.train(verbose=False, max_epochs=opts.max_epochs)
+            epochs = strategy.train(verbose=False, max_epochs=opts.max_epochs, patience=opts.patience)
             tr_time = time.time() - t0
 
             acc, loss, prec, rec, f1, y_true, preds = evaluate_test()

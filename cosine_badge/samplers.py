@@ -71,7 +71,7 @@ class BadgeMetricsBase(Strategy):
             loss_val = loss.item()
         return acc_final / len(loader_tr.dataset.X), loss_val
 
-    def train(self, reset=True, optimizer=0, verbose=False, data=None, net=None, max_epochs=2000):
+    def train(self, reset=True, optimizer=0, verbose=False, data=None, net=None, max_epochs=300, patience=50):
         def weight_reset(m):
             if isinstance(m, (nn.Conv2d, nn.Linear)):
                 m.reset_parameters()
@@ -99,7 +99,7 @@ class BadgeMetricsBase(Strategy):
 
         while acc_current < 0.99:
             acc_current, _ = self._train(epoch, loader_tr, optimizer)
-            if best_acc < acc_current:
+            if acc_current > best_acc + 1e-4:
                 best_acc = acc_current
                 attempts = 0
             else:
@@ -111,6 +111,8 @@ class BadgeMetricsBase(Strategy):
                 self.clf = deepcopy(self.net).apply(weight_reset).to(self.device)
                 optimizer = optim.Adam(self.clf.parameters(), lr=self.args['lr'], weight_decay=0)
 
+            if patience > 0 and attempts >= patience and acc_current >= 0.90:
+                break
             if attempts >= 50 and model_type in ('lin', 'linear'):
                 break
             if max_epochs > 0 and epoch >= max_epochs:
