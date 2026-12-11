@@ -13,7 +13,6 @@ e torchvision.datasets.CIFAR100).
 import argparse
 import csv
 import gc
-import json
 import os
 import sys
 import time
@@ -23,79 +22,27 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
-from PIL import Image
-from sklearn.metrics import precision_recall_fscore_support
 import torch
-import torch.nn.functional as F
-from torch.utils.data import Dataset
-from torchvision import datasets, transforms
 
+from badge_common.data_models import (
+    build_model,
+    default_data_path,
+    default_out_root,
+    evaluate_logits,
+    init_labeled_mask,
+    load_vision_dataset,
+    save_run_config,
+    set_coupled_seed,
+)
 from dimred_cifar100_badge import (
     ExactBadgeSampler,
     PCABadgeSampler,
     TopMBadgeSampler,
     run_scalability_benchmark,
 )
-import resnet
 
-_ON_KAGGLE = os.path.exists('/kaggle/working')
-_DEFAULT_DATA_PATH = '/tmp/badge_data' if _ON_KAGGLE else 'data'
-_DEFAULT_OUT_ROOT = '/kaggle/working/dimred_results' if _ON_KAGGLE else 'dimred_results'
-
-
-class _RGBHandler(Dataset):
-    def __init__(self, X, Y, transform=None):
-        self.X = X
-        self.Y = Y
-        self.transform = transform
-
-    def __getitem__(self, index):
-        x, y = self.X[index], self.Y[index]
-        if self.transform is not None:
-            x = Image.fromarray(x)
-            x = self.transform(x)
-        return x, y, index
-
-    def __len__(self):
-        return len(self.X)
-
-
-class _FastTrainTensorHandler(Dataset):
-    def __init__(self, X, Y, transform=None):
-        self.X = X
-        self.Y = Y
-
-    def __getitem__(self, index):
-        return self.X[index], self.Y[index], index
-
-    def __len__(self):
-        return len(self.X)
-
-
-def _load_cifar_dataset(name, path):
-    if name == 'CIFAR100':
-        tr = datasets.CIFAR100(os.path.join(path, 'CIFAR100'), train=True, download=True)
-        te = datasets.CIFAR100(os.path.join(path, 'CIFAR100'), train=False, download=True)
-        mean_v, std_v = (0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)
-        n_classes = 100
-    elif name == 'CIFAR10':
-        tr = datasets.CIFAR10(os.path.join(path, 'CIFAR10'), train=True, download=True)
-        te = datasets.CIFAR10(os.path.join(path, 'CIFAR10'), train=False, download=True)
-        mean_v, std_v = (0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)
-        n_classes = 10
-    else:
-        raise ValueError(f"Dataset non supportato: {name}")
-
-    X_tr = tr.data
-    Y_tr = torch.from_numpy(np.array(tr.targets)).long()
-    X_te = te.data
-    Y_te = torch.from_numpy(np.array(te.targets)).long()
-    return X_tr, Y_tr, X_te, Y_te, mean_v, std_v, n_classes
-
-
-def _precompute_tensors(X, Y, transform):
-    ds = _RGBHandler(X, Y, transform=transform)
-    return torch.stack([ds[i][0] for i in range(len(ds))], dim=0)
+_DEFAULT_DATA_PATH = default_data_path()
+_DEFAULT_OUT_ROOT = default_out_root('dimred_results')
 
 
 def build_parser():
@@ -173,77 +120,34 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(opts.path, exist_ok=True)
 
-    effective_seed = (1000 + opts.rep) if opts.seed < 0 else opts.seed
-    if effective_seed > 0:
-        np.random.seed(effective_seed)
-        torch.manual_seed(effective_seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(effective_seed)
+    effective_seed = set_coupled_seed(opts.rep, opts.seed)
+    save_run_config(out_dir, opts, effective_seed, tag)
 
-    with open(os.path.join(out_dir, 'config.json'), 'w') as jf:
-        cfg_dump = vars(opts).copy()
-        cfg_dump['effective_seed'] = effective_seed
-        cfg_dump['resolved_tag'] = tag
-        json.dump(cfg_dump, jf, indent=2)
+    ds = load_vision_dataset(opts.data, opts.path, aug=opts.aug, num_workers=opts.num_workers)
+    n_classes = ds['n_classes']
+    args = ds['strategy_args']
+    args['lr'] = opts.lr
+    args['modelType'] = 'resnet'
 
-    X_tr_raw, Y_tr, X_te_raw, Y_te, mean_v, std_v, n_classes = _load_cifar_dataset(opts.data, opts.path)
-
-    transform_test = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Normalize(mean_v, std_v),
-    ])
-    transform_aug = transforms.Compose([
-        transforms.RandomCrop(32, padding=4),
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),
-        transforms.Normalize(mean_v, std_v),
-    ])
-
-    args = {
-        'transform': transform_aug if opts.aug == 1 else transform_test,
-        'transformTest': transform_test,
-        'loader_tr_args': {'batch_size': 128, 'num_workers': opts.num_workers},
-        'loader_te_args': {'batch_size': 1000, 'num_workers': 0},
-        'lr': opts.lr,
-        'modelType': 'resnet',
-    }
-
-    # Pre-calcola tensori normalizzati per test ed estrazione embedding veloce
-    X_tr_eval = _precompute_tensors(X_tr_raw, Y_tr, transform_test)
-    X_te_eval = _precompute_tensors(X_te_raw, Y_te, transform_test)
-
-    if opts.aug == 0:
-        X_train_input = X_tr_eval
-        train_handler = _FastTrainTensorHandler
-    else:
-        X_train_input = X_tr_raw
-        train_handler = _RGBHandler
-
-    # Usa direttamente resnet.ResNet della repo originale con num_classes=100 (o 10)
-    net = resnet.ResNet(resnet.BasicBlock, [2, 2, 2, 2], num_classes=n_classes)
-
-    n_pool = len(Y_tr)
-    idxs_lb = np.zeros(n_pool, dtype=bool)
-    idxs_tmp = np.arange(n_pool)
-    np.random.shuffle(idxs_tmp)
-    idxs_lb[idxs_tmp[:opts.nStart]] = True
+    net = build_model('resnet', ds['in_dim'], n_classes)
+    idxs_lb = init_labeled_mask(len(ds['Y_train']), opts.nStart)
 
     if opts.method == 'exact':
         strategy = ExactBadgeSampler(
-            X_train_input, Y_tr, idxs_lb, net, train_handler, args,
-            X_eval_tensor=X_tr_eval, train_mode=opts.train_mode,
+            ds['X_train'], ds['Y_train'], idxs_lb, net, ds['train_handler'], args,
+            X_eval_tensor=ds['X_tr_eval'], train_mode=opts.train_mode,
         )
         param_val = n_classes
     elif opts.method == 'top_m':
         strategy = TopMBadgeSampler(
-            X_train_input, Y_tr, idxs_lb, net, train_handler, args,
-            top_m=opts.top_m, X_eval_tensor=X_tr_eval, train_mode=opts.train_mode,
+            ds['X_train'], ds['Y_train'], idxs_lb, net, ds['train_handler'], args,
+            top_m=opts.top_m, X_eval_tensor=ds['X_tr_eval'], train_mode=opts.train_mode,
         )
         param_val = opts.top_m
     else:
         strategy = PCABadgeSampler(
-            X_train_input, Y_tr, idxs_lb, net, train_handler, args,
-            proj_dim=opts.proj_dim, X_eval_tensor=X_tr_eval, train_mode=opts.train_mode,
+            ds['X_train'], ds['Y_train'], idxs_lb, net, ds['train_handler'], args,
+            proj_dim=opts.proj_dim, X_eval_tensor=ds['X_tr_eval'], train_mode=opts.train_mode,
         )
         param_val = opts.proj_dim
 
@@ -268,18 +172,6 @@ def main():
         'batch_unique_classes', 'batch_class_coverage_pct', 'batch_class_balance', 'potential_sum',
     ]
 
-    def evaluate_test():
-        logits = strategy.predict_logits_tensor(X_te_eval, Y_te)
-        loss_val = float(F.cross_entropy(logits, Y_te.long()).item())
-        preds = logits.argmax(dim=1).numpy()
-        y_true = Y_te.numpy()
-        top1 = float((preds == y_true).mean())
-        k_top = min(5, n_classes)
-        top5_idx = torch.topk(logits, k=k_top, dim=1).indices.numpy()
-        top5 = float(np.mean(np.any(top5_idx == y_true[:, None], axis=1)))
-        prec, rec, f1, _ = precision_recall_fscore_support(y_true, preds, average='macro', zero_division=0)
-        return top1, top5, loss_val, float(prec), float(rec), float(f1)
-
     empty_q = {
         'effective_dim': np.nan, 'embed_time_s': 0.0, 'proj_time_s': 0.0, 'kmeans_time_s': 0.0,
         'dist_corr_spearman': np.nan, 'dist_rel_error': np.nan, 'pca_explained_var_ratio': np.nan,
@@ -288,6 +180,24 @@ def main():
         'batch_unique_classes': np.nan, 'batch_class_coverage_pct': np.nan, 'batch_class_balance': np.nan,
         'potential_sum': np.nan,
     }
+
+    def eval_test():
+        logits = strategy.predict_logits_tensor(ds['X_te_eval'], ds['Y_test'])
+        return evaluate_logits(logits, ds['Y_test'], n_classes, include_top5=True)
+
+    def make_row(rd, tr_acc, tr_loss, ev, ep, tr_time, q_time, q_stats):
+        row = {
+            'tag': tag, 'method': opts.method, 'param_val': param_val,
+            'data': opts.data, 'n_classes': n_classes, 'train_mode': opts.train_mode, 'aug': opts.aug,
+            'nStart': opts.nStart, 'nQuery': opts.nQuery, 'lr': opts.lr, 'rep': opts.rep, 'seed': effective_seed,
+            'round': rd, 'n_labeled': int(idxs_lb.sum()), 'n_unlabeled': int((~idxs_lb).sum()),
+            'train_acc': round(tr_acc, 5), 'train_loss': round(tr_loss, 5),
+            'top1_acc': ev['acc'], 'top5_acc': ev['top5'], 'test_loss': ev['loss'],
+            'precision_macro': ev['precision_macro'], 'recall_macro': ev['recall_macro'], 'f1_macro': ev['f1_macro'],
+            'train_epochs': ep, 'train_time_s': round(tr_time, 3), 'query_time_s': round(q_time, 3),
+        }
+        row.update(q_stats)
+        return row
 
     pca_spectra = []
     csv_path = os.path.join(out_dir, 'metrics.csv')
@@ -307,24 +217,13 @@ def main():
             warm_lr_factor=opts.warm_lr_factor,
         )
         tr_time = time.time() - t0
-        top1, top5, te_loss, prec, rec, f1 = evaluate_test()
+        ev = eval_test()
         print(
-            f"{int(idxs_lb.sum())}\ttesting accuracy {top1:.4f}\ttop5 {top5:.4f}\tf1 {f1:.4f}\tep {ep}\ttr_time {tr_time:.1f}s",
+            f"{int(idxs_lb.sum())}\ttesting accuracy {ev['acc']:.4f}\ttop5 {ev['top5']:.4f}"
+            f"\tf1 {ev['f1_macro']:.4f}\tep {ep}\ttr_time {tr_time:.1f}s",
             flush=True,
         )
-
-        row0 = {
-            'tag': tag, 'method': opts.method, 'param_val': param_val,
-            'data': opts.data, 'n_classes': n_classes, 'train_mode': opts.train_mode, 'aug': opts.aug,
-            'nStart': opts.nStart, 'nQuery': opts.nQuery, 'lr': opts.lr, 'rep': opts.rep, 'seed': effective_seed,
-            'round': 0, 'n_labeled': int(idxs_lb.sum()), 'n_unlabeled': int((~idxs_lb).sum()),
-            'train_acc': round(tr_acc, 5), 'train_loss': round(tr_loss, 5),
-            'top1_acc': top1, 'top5_acc': top5, 'test_loss': te_loss,
-            'precision_macro': prec, 'recall_macro': rec, 'f1_macro': f1,
-            'train_epochs': ep, 'train_time_s': round(tr_time, 3), 'query_time_s': 0.0,
-        }
-        row0.update(empty_q)
-        writer.writerow(row0)
+        writer.writerow(make_row(0, tr_acc, tr_loss, ev, ep, tr_time, 0.0, empty_q))
         cf.flush()
 
         for rd in range(1, num_round + 1):
@@ -352,27 +251,15 @@ def main():
                 warm_lr_factor=opts.warm_lr_factor,
             )
             tr_time = time.time() - t0
-            top1, top5, te_loss, prec, rec, f1 = evaluate_test()
+            ev = eval_test()
             print(
-                f"{int(idxs_lb.sum())}\ttesting accuracy {top1:.4f}\ttop5 {top5:.4f}\tf1 {f1:.4f}"
+                f"{int(idxs_lb.sum())}\ttesting accuracy {ev['acc']:.4f}\ttop5 {ev['top5']:.4f}\tf1 {ev['f1_macro']:.4f}"
                 f"\tcls={q_stats['batch_unique_classes']}/{n_classes}"
                 f"\tspearman={q_stats['dist_corr_spearman']:.3f}"
                 f"\tq_time={q_time:.2f}s\ttr_time={tr_time:.1f}s",
                 flush=True,
             )
-
-            row = {
-                'tag': tag, 'method': opts.method, 'param_val': param_val,
-                'data': opts.data, 'n_classes': n_classes, 'train_mode': opts.train_mode, 'aug': opts.aug,
-                'nStart': opts.nStart, 'nQuery': opts.nQuery, 'lr': opts.lr, 'rep': opts.rep, 'seed': effective_seed,
-                'round': rd, 'n_labeled': int(idxs_lb.sum()), 'n_unlabeled': int((~idxs_lb).sum()),
-                'train_acc': round(tr_acc, 5), 'train_loss': round(tr_loss, 5),
-                'top1_acc': top1, 'top5_acc': top5, 'test_loss': te_loss,
-                'precision_macro': prec, 'recall_macro': rec, 'f1_macro': f1,
-                'train_epochs': ep, 'train_time_s': round(tr_time, 3), 'query_time_s': round(q_time, 3),
-            }
-            row.update(q_stats)
-            writer.writerow(row)
+            writer.writerow(make_row(rd, tr_acc, tr_loss, ev, ep, tr_time, q_time, q_stats))
             cf.flush()
 
             if int((~strategy.idxs_lb).sum()) < opts.nQuery:

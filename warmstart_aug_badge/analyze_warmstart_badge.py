@@ -6,7 +6,7 @@ rispetto alla versione base del paper (BADGE_Cold_NoAug).
 Produce:
   - all_metrics.csv, summary_table.csv, delta_vs_base_summary.csv
   - Grafico 1: Learning Curves 2x2 (Test Accuracy, Macro-F1, Test Loss)
-  - Grafico 2: Guadagno/Differenza vs BADGE Base + Analisi Perdita di Plasticità (Cold - Warm)
+  - Grafico 2: Guadagno/Differenza vs BADGE Base + Analisi Perdita di Plasticita' (Cold - Warm)
   - Grafico 3: Speedup Computazionale (Epoche cumulative, Tempo totale, Frontiera Tempo vs AULC)
   - Grafico 4: Dinamica Interna di BADGE (Overfitting Gap, Norma Gradienti, Entropia, Query Error)
   - Grafico 5: Griglia delle Confusion Matrix finali
@@ -15,7 +15,11 @@ Produce:
 import argparse
 import glob
 import os
-import shutil
+import sys
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import matplotlib
 matplotlib.use('Agg')
@@ -24,8 +28,18 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 
-_ON_KAGGLE = os.path.exists('/kaggle/working')
-_DEFAULT_RESULTS_DIR = '/kaggle/working/warmstart_results' if _ON_KAGGLE else 'warmstart_results'
+from badge_common.analysis_utils import (
+    ON_KAGGLE,
+    compute_aulc,
+    default_results_dir,
+    finalize_analysis_output,
+    load_experiment_metrics,
+    plot_mean_se_band,
+    save_figure_both,
+    standard_error,
+)
+
+_DEFAULT_RESULTS_DIR = default_results_dir('warmstart_results')
 
 _CANONICAL_ORDER = [
     ('cold', 0),
@@ -74,14 +88,7 @@ def _get_style(key, tag):
     return {'color': '#7f7f7f', 'linestyle': '-', 'marker': 'o', 'linewidth': 2.0, 'zorder': 5, 'label': tag}
 
 
-def _save_both(fig, figs_dir, stem):
-    fig.savefig(os.path.join(figs_dir, f"{stem}.pdf"), bbox_inches='tight')
-    fig.savefig(os.path.join(figs_dir, f"{stem}.png"), dpi=160, bbox_inches='tight')
-    plt.close(fig)
-
-
 def build_summary(df):
-    trapz_fn = getattr(np, 'trapezoid', getattr(np, 'trapz', None))
     rep_rows = []
     grp_cols = ['data', 'model', 'nQuery', 'tag', 'train_mode', 'aug', 'rep']
 
@@ -90,7 +97,6 @@ def build_summary(df):
         g = g.sort_values('n_labeled')
         x = g['n_labeled'].values
         y = g['test_acc'].values
-        aulc = float(trapz_fn(y, x) / (x[-1] - x[0])) if len(x) > 1 and x[-1] > x[0] else float(y[-1])
         gq = g[g['round'] > 0]
 
         rep_rows.append({
@@ -105,7 +111,7 @@ def build_summary(df):
             'final_f1': float(g['f1_macro'].iloc[-1]),
             'final_loss': float(g['test_loss'].iloc[-1]),
             'final_gen_gap': float(g['gen_gap'].iloc[-1]),
-            'AULC': aulc,
+            'AULC': compute_aulc(x, y),
             'total_epochs': float(g['cum_train_epochs'].iloc[-1]),
             'total_train_s': float(g['cum_train_time_s'].iloc[-1]),
             'query_time_s': float(gq['query_time_s'].mean()) if len(gq) else 0.0,
@@ -118,10 +124,6 @@ def build_summary(df):
         })
 
     rep_df = pd.DataFrame(rep_rows)
-
-    def _se(s):
-        return float(s.std(ddof=1) / np.sqrt(len(s))) if len(s) > 1 else 0.0
-
     agg_rows = []
     for (data, model, nq, tag, t_mode, aug), g in rep_df.groupby(['data', 'model', 'nQuery', 'tag', 'train_mode', 'aug']):
         ord_idx = _CANONICAL_ORDER.index((t_mode, int(aug))) if (t_mode, int(aug)) in _CANONICAL_ORDER else 99
@@ -135,16 +137,16 @@ def build_summary(df):
             'aug': int(aug),
             'reps': int(len(g)),
             'final_acc_mean': float(g['final_acc'].mean()),
-            'final_acc_se': _se(g['final_acc']),
+            'final_acc_se': standard_error(g['final_acc']),
             'final_f1_mean': float(g['final_f1'].mean()),
-            'final_f1_se': _se(g['final_f1']),
+            'final_f1_se': standard_error(g['final_f1']),
             'final_loss_mean': float(g['final_loss'].mean()),
             'final_gen_gap_mean': float(g['final_gen_gap'].mean()),
             'AULC_mean': float(g['AULC'].mean()),
-            'AULC_se': _se(g['AULC']),
+            'AULC_se': standard_error(g['AULC']),
             'total_epochs_mean': float(g['total_epochs'].mean()),
             'total_train_s_mean': float(g['total_train_s'].mean()),
-            'total_train_s_se': _se(g['total_train_s']),
+            'total_train_s_se': standard_error(g['total_train_s']),
             'query_time_s_mean': float(g['query_time_s'].mean()),
             'grad_norm_sel_mean': float(g['grad_norm_sel'].mean()),
             'u_gain_ratio_mean': float(g['u_gain_ratio'].mean()),
@@ -154,8 +156,7 @@ def build_summary(df):
             'class_balance_mean': float(g['class_balance'].mean()),
         })
 
-    summary = pd.DataFrame(agg_rows).sort_values(['data', 'model', 'nQuery', '_ord']).drop(columns=['_ord'])
-    return rep_df, summary
+    return pd.DataFrame(agg_rows).sort_values(['data', 'model', 'nQuery', '_ord']).drop(columns=['_ord'])
 
 
 def build_delta_vs_base(summary):
@@ -194,29 +195,13 @@ def generate_plots(df, summary, results_dir, figs_dir):
         g_df = df[(df['data'] == data) & (df['model'] == model) & (df['nQuery'] == nq)]
         ordered = _ordered_regimes(g_df)
         suffix = f"{data}_{model}_q{nq}"
+        style_fn = lambda item: _get_style(item[0], item[1])
 
         def _plot_curve(ax, col, ylab, ttl, only_query_rounds=False):
-            src = g_df[g_df['round'] > 0] if only_query_rounds else g_df
-            for key, tag in ordered:
-                st = _get_style(key, tag)
-                gt = src[src['tag'] == tag]
-                if len(gt) == 0:
-                    continue
-                s = gt.groupby('n_labeled')[col].agg(['mean', 'std', 'count']).reset_index()
-                se = s['std'].fillna(0.0) / np.sqrt(s['count'])
-                ax.plot(
-                    s['n_labeled'], s['mean'],
-                    color=st['color'], linestyle=st['linestyle'], marker=st['marker'],
-                    markersize=4.5, linewidth=st['linewidth'], zorder=st['zorder'], label=st['label'],
-                )
-                ax.fill_between(
-                    s['n_labeled'], s['mean'] - se, s['mean'] + se,
-                    color=st['color'], alpha=0.15, zorder=st['zorder'] - 1,
-                )
-            ax.set_title(ttl)
-            ax.set_xlabel('# Etichette acquisite')
-            ax.set_ylabel(ylab)
-            ax.grid(True, linestyle='--', alpha=0.5)
+            plot_mean_se_band(
+                ax, g_df, col, ordered, style_fn, ylab, ttl,
+                only_query_rounds=only_query_rounds,
+            )
 
         # --- GRAFICO 1: Learning Curves 2x2 (Accuracy, Macro-F1, Test Loss) ---
         fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.2))
@@ -226,9 +211,9 @@ def generate_plots(df, summary, results_dir, figs_dir):
         axes[0].legend(fontsize=8.5)
         fig.suptitle(f"BADGE nei 4 Regimi di Training: Cold/Warm \u00d7 NoAug/Aug ({data}, {model}, nQuery={nq})", fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"1_learning_curves_2x2_{suffix}")
+        save_figure_both(fig, figs_dir, f"1_learning_curves_2x2_{suffix}")
 
-        # --- GRAFICO 2: Differenza vs BADGE Base + Analisi Perdita di Plasticità ---
+        # --- GRAFICO 2: Differenza vs BADGE Base + Analisi Perdita di Plasticita' ---
         fig, axes = plt.subplots(1, 3, figsize=(18, 5.3))
         base_df = g_df[(g_df['train_mode'] == 'cold') & (g_df['aug'] == 0)]
         if len(base_df) > 0:
@@ -269,7 +254,6 @@ def generate_plots(df, summary, results_dir, figs_dir):
                 axes[1].grid(True, axis='y', linestyle='--', alpha=0.5)
                 axes[1].legend(fontsize=8.5)
 
-        # Pannello 3: Warm-Start Gap (Cold - Warm) con e senza Augmentation
         for aug_val, col_gap, lbl_gap in [(0, '#d62728', 'Senza Aug (Cold_NoAug \u2212 Warm_NoAug)'),
                                           (1, '#2ca02c', 'Con Aug (Cold_Aug \u2212 Warm_Aug)')]:
             c_sub = g_df[(g_df['train_mode'] == 'cold') & (g_df['aug'] == aug_val)]
@@ -290,7 +274,7 @@ def generate_plots(df, summary, results_dir, figs_dir):
 
         fig.suptitle(f"Analisi Differenziale vs BADGE Base e Effetto Plasticit\u00e0 ({data}, {model}, nQuery={nq})", fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"2_delta_and_plasticity_{suffix}")
+        save_figure_both(fig, figs_dir, f"2_delta_and_plasticity_{suffix}")
 
         # --- GRAFICO 3: Efficienza Computazionale & Frontiera Tempo-AULC ---
         fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.2))
@@ -322,7 +306,6 @@ def generate_plots(df, summary, results_dir, figs_dir):
                     ha='center', va='bottom', fontsize=9, fontweight='bold',
                 )
 
-        # Pannello 3: Frontiera Tempo Totale vs AULC
         for _, r in g_sum_ord.iterrows():
             st = _get_style((r['train_mode'], int(r['aug'])), r['tag'])
             axes[2].errorbar(
@@ -342,7 +325,7 @@ def generate_plots(df, summary, results_dir, figs_dir):
 
         fig.suptitle(f"Analisi Efficienza Computazionale e Speedup ({data}, {model}, nQuery={nq})", fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"3_speedup_and_cost_tradeoff_{suffix}")
+        save_figure_both(fig, figs_dir, f"3_speedup_and_cost_tradeoff_{suffix}")
 
         # --- GRAFICO 4: Dinamica Interna di BADGE (Overfitting e Batch Selezionato) ---
         fig, axes = plt.subplots(2, 2, figsize=(14, 9.5))
@@ -353,11 +336,11 @@ def generate_plots(df, summary, results_dir, figs_dir):
         axes[0, 0].legend(fontsize=8.5)
         fig.suptitle(f"Effetto del Regime di Training sulla Selezione Interna di BADGE ({data}, {model}, nQuery={nq})", fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"4_badge_internal_dynamics_{suffix}")
+        save_figure_both(fig, figs_dir, f"4_badge_internal_dynamics_{suffix}")
 
         # --- GRAFICO 5: Confusion Matrix finali dei regimi presenti ---
         cm_entries = []
-        for key, tag in ordered:
+        for _, tag in ordered:
             cm_files = sorted(glob.glob(os.path.join(results_dir, f"{data}_{model}_q{nq}_{tag}_rep*", 'confusion_matrix.npy')))
             if not cm_files:
                 cm_files = sorted(glob.glob(os.path.join(results_dir, f"*{tag}_rep*", 'confusion_matrix.npy')))
@@ -379,23 +362,17 @@ def generate_plots(df, summary, results_dir, figs_dir):
                 r_i, c_i = divmod(idx_empty, ncols)
                 axes_cm[r_i, c_i].axis('off')
             fig.tight_layout()
-            _save_both(fig, figs_dir, f"5_confusion_matrices_{suffix}")
+            save_figure_both(fig, figs_dir, f"5_confusion_matrices_{suffix}")
 
 
 def main():
     p = argparse.ArgumentParser(description='Analisi 2x2 Warm-Starting e Data Augmentation su BADGE')
     p.add_argument('--results_dir', type=str, default=_DEFAULT_RESULTS_DIR)
-    p.add_argument('--make_zip', type=int, default=1 if _ON_KAGGLE else 0)
+    p.add_argument('--make_zip', type=int, default=1 if ON_KAGGLE else 0)
     opts = p.parse_args()
 
-    csv_files = sorted(glob.glob(os.path.join(opts.results_dir, '*', 'metrics.csv')))
-    if not csv_files:
-        raise FileNotFoundError(f"Nessun file metrics.csv trovato in {opts.results_dir}/*/")
-
-    df = pd.concat([pd.read_csv(f) for f in csv_files], ignore_index=True)
-    df.to_csv(os.path.join(opts.results_dir, 'all_metrics.csv'), index=False)
-
-    _, summary = build_summary(df)
+    df = load_experiment_metrics(opts.results_dir)
+    summary = build_summary(df)
     summary.to_csv(os.path.join(opts.results_dir, 'summary_table.csv'), index=False)
 
     delta_df = build_delta_vs_base(summary)
@@ -408,16 +385,7 @@ def main():
     os.makedirs(figs_dir, exist_ok=True)
     generate_plots(df, summary, opts.results_dir, figs_dir)
 
-    generated = sorted(glob.glob(os.path.join(figs_dir, '*.pdf')))
-    print(f"\nGenerati {len(generated)} grafici (in PDF + PNG) in: {figs_dir}")
-    for g in generated:
-        print(" -", os.path.basename(g))
-
-    if opts.make_zip:
-        parent = os.path.dirname(os.path.abspath(opts.results_dir))
-        zip_base = os.path.join(parent, os.path.basename(os.path.abspath(opts.results_dir)) + '_all')
-        zip_path = shutil.make_archive(zip_base, 'zip', opts.results_dir)
-        print("Archivio ZIP pronto per il download:", zip_path)
+    finalize_analysis_output(opts.results_dir, figs_dir, make_zip=opts.make_zip)
 
 
 if __name__ == '__main__':

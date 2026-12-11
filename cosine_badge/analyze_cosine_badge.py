@@ -4,18 +4,22 @@ BADGE Base (Distanza Euclidea) e Weighted Cosine BADGE (alpha-BADGE).
 
 Legge tutti i file metrics.csv in --results_dir (default /kaggle/working/cosine_results
 su Kaggle, oppure ./cosine_results in locale) e genera:
-- all_metrics.csv e summary_table.csv
-- Grafico 1: Frontiera di Pareto 2D (Diversità angolare vs Guadagno di Incertezza)
+- all_metrics.csv, summary_table.csv, delta_1vs1_*.csv e delta_vs_original_summary.csv
+- Grafico 1: Frontiera di Pareto 2D (Diversita' angolare vs Guadagno di Incertezza)
 - Grafico 2: Ridondanza Collineare (max_neighbor_cosine_sim, cos>0.9), Class Balance e Query Error
 - Grafico 3: Learning Curves comparative (Accuracy, Macro-F1, Test Loss vs # Etichette)
 - Grafico 4: Curva di Ablation su alpha (AULC e Final Accuracy vs alpha, rispetto a BADGE Base)
 - Grafico 5: Confronto tempi medi di Query (secondi/round)
+- Grafico 6: Confronto diretto 1-vs-1 contro BADGE k-means++ Originale
 """
 
 import argparse
-import glob
 import os
-import shutil
+import sys
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import matplotlib
 matplotlib.use('Agg')
@@ -23,8 +27,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-_ON_KAGGLE = os.path.exists('/kaggle/working')
-_DEFAULT_RESULTS_DIR = '/kaggle/working/cosine_results' if _ON_KAGGLE else 'cosine_results'
+from badge_common.analysis_utils import (
+    ON_KAGGLE,
+    compute_aulc,
+    default_results_dir,
+    finalize_analysis_output,
+    load_experiment_metrics,
+    plot_mean_se_band,
+    save_figure_both,
+    standard_error,
+)
+
+_DEFAULT_RESULTS_DIR = default_results_dir('cosine_results')
 
 
 def _sort_variants(sub_df):
@@ -70,7 +84,6 @@ def _variant_styles(ordered_tags, sub_df):
 
 
 def build_summary(df):
-    trapz_fn = getattr(np, 'trapezoid', getattr(np, 'trapz', None))
     rep_rows = []
     group_cols = ['data', 'model', 'nQuery', 'tag', 'variant', 'rep']
 
@@ -79,7 +92,6 @@ def build_summary(df):
         g = g.sort_values('n_labeled')
         x = g['n_labeled'].values
         y = g['test_acc'].values
-        aulc = float(trapz_fn(y, x) / (x[-1] - x[0])) if len(x) > 1 and x[-1] > x[0] else float(y[-1])
         alpha_val = g['alpha'].iloc[0] if variant == 'cosine' else np.nan
         gq = g[g['round'] > 0]
 
@@ -94,7 +106,7 @@ def build_summary(df):
             'final_acc': float(y[-1]),
             'final_f1': float(g['f1_macro'].iloc[-1]),
             'final_loss': float(g['test_loss'].iloc[-1]),
-            'AULC': aulc,
+            'AULC': compute_aulc(x, y),
             'mean_cos_dist': float(gq['mean_pairwise_cosine_dist'].mean()) if len(gq) else np.nan,
             'max_nb_cos_sim': float(gq['max_neighbor_cosine_sim'].mean()) if len(gq) else np.nan,
             'frac_collinear_09': float(gq['frac_collinear_gt09'].mean()) if len(gq) else np.nan,
@@ -108,10 +120,6 @@ def build_summary(df):
         })
 
     rep_df = pd.DataFrame(rep_rows)
-
-    def _se(s):
-        return float(s.std(ddof=1) / np.sqrt(len(s))) if len(s) > 1 else 0.0
-
     agg_rows = []
     for (data, model, nq, tag, variant), g in rep_df.groupby(['data', 'model', 'nQuery', 'tag', 'variant']):
         alpha_val = g['alpha'].iloc[0] if variant == 'cosine' else np.nan
@@ -124,35 +132,29 @@ def build_summary(df):
             'alpha': alpha_val,
             'reps': int(len(g)),
             'final_acc_mean': float(g['final_acc'].mean()),
-            'final_acc_se': _se(g['final_acc']),
+            'final_acc_se': standard_error(g['final_acc']),
             'final_f1_mean': float(g['final_f1'].mean()),
-            'final_f1_se': _se(g['final_f1']),
+            'final_f1_se': standard_error(g['final_f1']),
             'AULC_mean': float(g['AULC'].mean()),
-            'AULC_se': _se(g['AULC']),
+            'AULC_se': standard_error(g['AULC']),
             'mean_cos_dist': float(g['mean_cos_dist'].mean()),
-            'mean_cos_dist_se': _se(g['mean_cos_dist']),
+            'mean_cos_dist_se': standard_error(g['mean_cos_dist']),
             'max_nb_cos_sim': float(g['max_nb_cos_sim'].mean()),
-            'max_nb_cos_sim_se': _se(g['max_nb_cos_sim']),
+            'max_nb_cos_sim_se': standard_error(g['max_nb_cos_sim']),
             'frac_collinear_09': float(g['frac_collinear_09'].mean()),
             'u_gain_ratio': float(g['u_gain_ratio'].mean()),
-            'u_gain_ratio_se': _se(g['u_gain_ratio']),
+            'u_gain_ratio_se': standard_error(g['u_gain_ratio']),
             'query_err_mean': float(g['query_err'].mean()),
             'class_balance_mean': float(g['class_balance'].mean()),
             'query_time_s': float(g['query_time_s'].mean()),
-            'query_time_se': _se(g['query_time_s']),
+            'query_time_se': standard_error(g['query_time_s']),
         })
 
     summary = pd.DataFrame(agg_rows)
     summary['is_cos'] = (summary['variant'] == 'cosine').astype(int)
     summary['alpha_sort'] = summary['alpha'].fillna(-1.0)
     summary = summary.sort_values(['data', 'model', 'nQuery', 'is_cos', 'alpha_sort']).drop(columns=['is_cos', 'alpha_sort'])
-    return rep_df, summary
-
-
-def _save_both(fig, figs_dir, stem):
-    fig.savefig(os.path.join(figs_dir, f"{stem}.pdf"), bbox_inches='tight')
-    fig.savefig(os.path.join(figs_dir, f"{stem}.png"), dpi=160, bbox_inches='tight')
-    plt.close(fig)
+    return summary
 
 
 def plot_per_setting(df, summary, figs_dir):
@@ -162,7 +164,7 @@ def plot_per_setting(df, summary, figs_dir):
         styles = _variant_styles(ordered_tags, g_df)
         suffix = f"{data}_{model}_q{nq}"
 
-        # --- GRAFICO 1: Frontiera di Pareto Incertezza vs Diversità Angolare ---
+        # --- GRAFICO 1: Frontiera di Pareto Incertezza vs Diversita' Angolare ---
         fig, ax = plt.subplots(figsize=(8.5, 6))
         cos_sub = g_sum[g_sum['variant'] == 'cosine'].sort_values('alpha')
         if len(cos_sub) > 1:
@@ -185,8 +187,7 @@ def plot_per_setting(df, summary, figs_dir):
                 textcoords='offset points', xytext=(6, 5), fontsize=9.5, fontweight='bold',
             )
 
-        euc_sub = g_sum[g_sum['variant'] == 'euclidean']
-        for _, r in euc_sub.iterrows():
+        for _, r in g_sum[g_sum['variant'] == 'euclidean'].iterrows():
             ax.errorbar(
                 r['mean_cos_dist'], r['u_gain_ratio'],
                 xerr=r['mean_cos_dist_se'], yerr=r['u_gain_ratio_se'],
@@ -204,7 +205,7 @@ def plot_per_setting(df, summary, figs_dir):
         ax.set_ylabel("Guadagno di Incertezza: ||g_x||_batch / ||g_x||_pool  \u2192", fontsize=11)
         ax.grid(True, linestyle='--', alpha=0.5)
         ax.legend(fontsize=9)
-        _save_both(fig, figs_dir, f"1_pareto_diversity_uncertainty_{suffix}")
+        save_figure_both(fig, figs_dir, f"1_pareto_diversity_uncertainty_{suffix}")
 
         # --- GRAFICO 2: Ridondanza Collineare, Class Balance e Query Error ---
         fig, axes = plt.subplots(2, 2, figsize=(13.5, 9))
@@ -242,7 +243,7 @@ def plot_per_setting(df, summary, figs_dir):
 
         fig.suptitle(f"Analisi Geometrica del Batch Selezionato ({data}, {model}, nQuery={nq})", fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"2_collinearity_and_balance_{suffix}")
+        save_figure_both(fig, figs_dir, f"2_collinearity_and_balance_{suffix}")
 
         # --- GRAFICO 3: Learning Curves (Accuracy, Macro-F1, Test Loss) ---
         fig, axes = plt.subplots(1, 3, figsize=(17, 5.2))
@@ -252,26 +253,11 @@ def plot_per_setting(df, summary, figs_dir):
             ('test_loss', 'Test Cross-Entropy Loss', 'Andamento Test Loss'),
         ]
         for ax, (col, ylab, ttl) in zip(axes, metrics_cfg):
-            for t in ordered_tags:
-                st = styles[t]
-                gt = g_df[g_df['tag'] == t]
-                s = gt.groupby('n_labeled')[col].agg(['mean', 'std', 'count']).reset_index()
-                se = s['std'].fillna(0.0) / np.sqrt(s['count'])
-                ax.plot(
-                    s['n_labeled'], s['mean'],
-                    color=st['color'], linestyle=st['linestyle'], marker=st['marker'],
-                    markersize=4, linewidth=st['linewidth'], zorder=st['zorder'], label=st['label'],
-                )
-                ax.fill_between(s['n_labeled'], s['mean'] - se, s['mean'] + se,
-                                color=st['color'], alpha=0.15, zorder=st['zorder'] - 1)
-            ax.set_title(ttl)
-            ax.set_xlabel('# Etichette acquisite')
-            ax.set_ylabel(ylab)
-            ax.grid(True, linestyle='--', alpha=0.5)
+            plot_mean_se_band(ax, g_df, col, ordered_tags, styles, ylab, ttl, markersize=4.0)
         axes[0].legend(fontsize=8.5)
         fig.suptitle(f"Confronto Performance Predittive ({data}, {model}, nQuery={nq})", fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"3_learning_curves_{suffix}")
+        save_figure_both(fig, figs_dir, f"3_learning_curves_{suffix}")
 
         # --- GRAFICO 5: Confronto Tempi di Query ---
         fig, ax = plt.subplots(figsize=(8, 4.8))
@@ -283,7 +269,7 @@ def plot_per_setting(df, summary, figs_dir):
         ax.set_title(f"Tempo di Query per Round ({data}, {model}, nQuery={nq})")
         ax.grid(True, axis='y', linestyle='--', alpha=0.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"5_query_times_{suffix}")
+        save_figure_both(fig, figs_dir, f"5_query_times_{suffix}")
 
 
 def plot_alpha_ablation(summary, figs_dir):
@@ -313,11 +299,9 @@ def plot_alpha_ablation(summary, figs_dir):
                 )
 
             if len(sub_e) > 0:
-                e_aulc = float(sub_e['AULC_mean'].iloc[0])
-                e_acc = float(sub_e['final_acc_mean'].iloc[0])
-                axes[0].axhline(e_aulc, linestyle='--', linewidth=1.8, color=col, alpha=0.8,
+                axes[0].axhline(float(sub_e['AULC_mean'].iloc[0]), linestyle='--', linewidth=1.8, color=col, alpha=0.8,
                                 label=f'BADGE Euclidea (nQuery={nq})')
-                axes[1].axhline(e_acc, linestyle='--', linewidth=1.8, color=col, alpha=0.8,
+                axes[1].axhline(float(sub_e['final_acc_mean'].iloc[0]), linestyle='--', linewidth=1.8, color=col, alpha=0.8,
                                 label=f'BADGE Euclidea (nQuery={nq})')
 
         axes[0].set_title(f"AULC (Area Sotto la Learning Curve) vs \u03b1 ({data}, {model})")
@@ -333,17 +317,11 @@ def plot_alpha_ablation(summary, figs_dir):
         axes[1].legend(fontsize=8.5)
 
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"4_alpha_ablation_{data}_{model}")
+        save_figure_both(fig, figs_dir, f"4_alpha_ablation_{data}_{model}")
 
 
 def plot_direct_1vs1_vs_original(df, summary, figs_dir, results_dir, focus_alpha='auto'):
-    """
-    Grafico 6 + CSV dedicati al confronto diretto 1-vs-1 tra il k-means++ euclideo
-    originale del progetto e la variante Cosine-BADGE:
-      - Pannello 1: Learning curve 1-vs-1 Test Accuracy (Originale vs Cosine alpha*)
-      - Pannello 2: Guadagno/perdita round-per-round Delta Accuracy in punti %
-      - Pannello 3: Delta AULC e Delta Final Accuracy (in punti %) di tutti gli alpha rispetto all'Originale
-    """
+    """Grafico 6 + CSV dedicati al confronto diretto 1-vs-1 tra k-means++ originale e Cosine-BADGE."""
     delta_summary_rows = []
 
     for (data, model, nq), g_sum in summary.groupby(['data', 'model', 'nQuery']):
@@ -370,10 +348,8 @@ def plot_direct_1vs1_vs_original(df, summary, figs_dir, results_dir, focus_alpha
                 'delta_max_nb_cos_sim': float(cr['max_nb_cos_sim'] - euc_base['max_nb_cos_sim']),
             })
 
-        # Seleziona l'alpha protagonista per il confronto 1-vs-1 round per round
         if focus_alpha != 'auto':
-            target_a = float(focus_alpha)
-            idx_closest = (cos_rows['alpha'] - target_a).abs().idxmin()
+            idx_closest = (cos_rows['alpha'] - float(focus_alpha)).abs().idxmin()
             best_cos = cos_rows.loc[idx_closest]
             sel_note = f"\u03b1={best_cos['alpha']:g}"
         else:
@@ -381,16 +357,8 @@ def plot_direct_1vs1_vs_original(df, summary, figs_dir, results_dir, focus_alpha
             sel_note = f"miglior \u03b1={best_cos['alpha']:g}"
 
         g_df = df[(df['data'] == data) & (df['model'] == model) & (df['nQuery'] == nq)]
-        euc_curve = (
-            g_df[g_df['variant'] == 'euclidean']
-            .groupby('n_labeled')[['test_acc', 'f1_macro']]
-            .agg(['mean', 'std', 'count'])
-        )
-        cos_curve = (
-            g_df[g_df['tag'] == best_cos['tag']]
-            .groupby('n_labeled')[['test_acc', 'f1_macro']]
-            .agg(['mean', 'std', 'count'])
-        )
+        euc_curve = g_df[g_df['variant'] == 'euclidean'].groupby('n_labeled')[['test_acc', 'f1_macro']].agg(['mean', 'std', 'count'])
+        cos_curve = g_df[g_df['tag'] == best_cos['tag']].groupby('n_labeled')[['test_acc', 'f1_macro']].agg(['mean', 'std', 'count'])
 
         common_n = sorted(set(euc_curve.index).intersection(set(cos_curve.index)))
         if not common_n:
@@ -403,12 +371,11 @@ def plot_direct_1vs1_vs_original(df, summary, figs_dir, results_dir, focus_alpha
         c_se = (cos_curve.loc[common_n, ('test_acc', 'std')].fillna(0.0) /
                 np.sqrt(cos_curve.loc[common_n, ('test_acc', 'count')])).values
         delta_pp = (c_mean - e_mean) * 100.0
-
         e_f1 = euc_curve.loc[common_n, ('f1_macro', 'mean')].values
         c_f1 = cos_curve.loc[common_n, ('f1_macro', 'mean')].values
 
         suffix = f"{data}_{model}_q{nq}"
-        round_cmp_df = pd.DataFrame({
+        pd.DataFrame({
             'n_labeled': common_n,
             'acc_kmeanspp_original': e_mean,
             'acc_cosine': c_mean,
@@ -416,12 +383,10 @@ def plot_direct_1vs1_vs_original(df, summary, figs_dir, results_dir, focus_alpha
             'f1_kmeanspp_original': e_f1,
             'f1_cosine': c_f1,
             'delta_f1_pp': (c_f1 - e_f1) * 100.0,
-        })
-        round_cmp_df.to_csv(os.path.join(results_dir, f"delta_1vs1_{suffix}.csv"), index=False)
+        }).to_csv(os.path.join(results_dir, f"delta_1vs1_{suffix}.csv"), index=False)
 
         fig, axes = plt.subplots(1, 3, figsize=(18, 5.3))
 
-        # Pannello 1: Curva 1-vs-1 Test Accuracy
         axes[0].plot(common_n, e_mean, 'k--s', linewidth=2.3, markersize=5,
                      label='BADGE k-means++ Originale (Euclidea)')
         axes[0].fill_between(common_n, e_mean - e_se, e_mean + e_se, color='black', alpha=0.12)
@@ -434,7 +399,6 @@ def plot_direct_1vs1_vs_original(df, summary, figs_dir, results_dir, focus_alpha
         axes[0].grid(True, linestyle='--', alpha=0.5)
         axes[0].legend(fontsize=9)
 
-        # Pannello 2: Delta Accuracy round per round
         x_idx = np.arange(len(common_n))
         bar_cols = ['#2ca02c' if d >= 0 else '#d62728' for d in delta_pp]
         axes[1].bar(x_idx, delta_pp, color=bar_cols, edgecolor='black', alpha=0.86)
@@ -447,7 +411,6 @@ def plot_direct_1vs1_vs_original(df, summary, figs_dir, results_dir, focus_alpha
         axes[1].set_ylabel('\u0394 Accuracy (punti percentuali %)')
         axes[1].grid(True, axis='y', linestyle='--', alpha=0.5)
 
-        # Pannello 3: Guadagno/perdita di TUTTI gli alpha rispetto all'Originale
         a_labels = [f"\u03b1={a:g}" for a in cos_rows['alpha']]
         d_aulc = (cos_rows['AULC_mean'].values - float(euc_base['AULC_mean'])) * 100.0
         d_facc = (cos_rows['final_acc_mean'].values - float(euc_base['final_acc_mean'])) * 100.0
@@ -467,7 +430,7 @@ def plot_direct_1vs1_vs_original(df, summary, figs_dir, results_dir, focus_alpha
         fig.suptitle(f"Confronto Diretto: BADGE k-means++ Originale vs Modifica Coseno ({data}, {model}, nQuery={nq})",
                      fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"6_confronto_1vs1_originale_vs_cosine_{suffix}")
+        save_figure_both(fig, figs_dir, f"6_confronto_1vs1_originale_vs_cosine_{suffix}")
 
     return pd.DataFrame(delta_summary_rows)
 
@@ -478,20 +441,13 @@ def main():
                    help='Cartella contenente le sottocartelle degli esperimenti con metrics.csv')
     p.add_argument('--focus_alpha', type=str, default='auto',
                    help="Valore di alpha per il grafico 1-vs-1 contro l'originale ('auto' sceglie il miglior AULC, oppure es. '2.0')")
-    p.add_argument('--make_zip', type=int, default=1 if _ON_KAGGLE else 0,
+    p.add_argument('--make_zip', type=int, default=1 if ON_KAGGLE else 0,
                    help='Se 1, crea anche un archivio .zip con tutti i CSV e grafici')
     opts = p.parse_args()
 
-    csv_files = sorted(glob.glob(os.path.join(opts.results_dir, '*', 'metrics.csv')))
-    if not csv_files:
-        raise FileNotFoundError(f"Nessun file metrics.csv trovato in {opts.results_dir}/*/")
-
-    df = pd.concat([pd.read_csv(f) for f in csv_files], ignore_index=True)
-    df.to_csv(os.path.join(opts.results_dir, 'all_metrics.csv'), index=False)
-
-    _, summary = build_summary(df)
-    summary_path = os.path.join(opts.results_dir, 'summary_table.csv')
-    summary.to_csv(summary_path, index=False)
+    df = load_experiment_metrics(opts.results_dir)
+    summary = build_summary(df)
+    summary.to_csv(os.path.join(opts.results_dir, 'summary_table.csv'), index=False)
 
     print("\n=== TABELLA RIASSUNTIVA: BADGE EUCLIDEO vs WEIGHTED COSINE BADGE ===")
     cols_show = [
@@ -512,16 +468,7 @@ def main():
         print("\n=== DIFFERENZE (IN PUNTI %) RISPETTO A BADGE k-means++ ORIGINALE ===")
         print(delta_df.to_string(index=False, float_format=lambda v: f"{v:+.3f}" if isinstance(v, float) else str(v)))
 
-    generated = sorted(glob.glob(os.path.join(figs_dir, '*.pdf')))
-    print(f"\nGenerati {len(generated)} grafici (in PDF + PNG) in: {figs_dir}")
-    for g in generated:
-        print(" -", os.path.basename(g))
-
-    if opts.make_zip:
-        parent = os.path.dirname(os.path.abspath(opts.results_dir))
-        zip_base = os.path.join(parent, os.path.basename(os.path.abspath(opts.results_dir)) + '_all')
-        zip_path = shutil.make_archive(zip_base, 'zip', opts.results_dir)
-        print("Archivio ZIP pronto per il download:", zip_path)
+    finalize_analysis_output(opts.results_dir, figs_dir, make_zip=opts.make_zip)
 
 
 if __name__ == '__main__':

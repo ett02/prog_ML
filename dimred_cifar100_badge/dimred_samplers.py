@@ -12,13 +12,8 @@ del gradient embedding g_x in R^{K * d} per dataset con molte classi (es. CIFAR-
    Riduzione spettrale globale tramite Matrix-Free Randomized SVD (Halko-Martinsson-Tropp)
    eseguita a mini-batch su GPU senza mai allocare la matrice densa N x (K*d) da 2.56 GB,
    con calcolo esatto della varianza spiegata cumulativa.
-
-Carica Strategy direttamente da query_strategies/strategy.py tramite importlib
-senza modificare alcun file originale della repository.
 """
 
-from copy import deepcopy
-import importlib.util
 import os
 import sys
 import time
@@ -26,126 +21,13 @@ import time
 import numpy as np
 from scipy.stats import spearmanr
 import torch
-from torch import nn
-import torch.nn.functional as F
-import torch.optim as optim
-from torch.utils.data import DataLoader, Dataset
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-_STRAT_PATH = os.path.join(_REPO_ROOT, 'query_strategies', 'strategy.py')
-_spec = importlib.util.spec_from_file_location('_orig_strategy_dimred', _STRAT_PATH)
-_orig_strategy_mod = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_orig_strategy_mod)
-Strategy = _orig_strategy_mod.Strategy
-
-
-class FastEvalTensorDataset(Dataset):
-    """Dataset in memoria per inferenza/embedding rapidi su tensori gia' normalizzati."""
-
-    def __init__(self, X_tensor, Y_tensor):
-        self.X = X_tensor
-        self.Y = Y_tensor
-
-    def __getitem__(self, index):
-        return self.X[index], self.Y[index], index
-
-    def __len__(self):
-        return len(self.X)
-
-
-def _full_weight_reset(m):
-    if isinstance(m, (nn.Conv2d, nn.Linear)):
-        m.reset_parameters()
-    elif isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
-        m.reset_running_stats()
-        if m.affine:
-            m.reset_parameters()
-
-
-def _kronecker_dist_to_center(res_probs, prob_norms_sq, embs, emb_norms_sq, idx_c):
-    cp_vec = res_probs[idx_c]
-    cp_sq = prob_norms_sq[idx_c]
-    cz_vec = embs[idx_c]
-    cz_sq = emb_norms_sq[idx_c]
-    dist_sq = prob_norms_sq * emb_norms_sq + cp_sq * cz_sq - 2.0 * (res_probs @ cp_vec) * (embs @ cz_vec)
-    return np.sqrt(np.clip(dist_sq, a_min=0.0, a_max=None))
-
-
-def _kmeanspp_kronecker(res_probs, prob_norms_sq, embs, emb_norms_sq, n):
-    """Seeding k-means++ euclideo in O(m*(K+d)) sui fattori del prodotto di Kronecker."""
-    m = len(res_probs)
-    n = min(n, m)
-    chosen = set()
-    chosen_list = []
-    min_dist = None
-
-    for step in range(n):
-        if step == 0:
-            ind = int(np.argmax(prob_norms_sq * emb_norms_sq))
-            min_dist = _kronecker_dist_to_center(res_probs, prob_norms_sq, embs, emb_norms_sq, ind)
-            min_dist[ind] = 0.0
-        else:
-            d2 = min_dist ** 2
-            d2[chosen_list] = 0.0
-            s_d2 = float(np.sum(d2))
-            if s_d2 > 0.0:
-                ind = int(np.random.choice(m, p=d2 / s_d2))
-            else:
-                avail = [i for i in range(m) if i not in chosen]
-                ind = int(np.random.choice(avail))
-
-            new_d = _kronecker_dist_to_center(res_probs, prob_norms_sq, embs, emb_norms_sq, ind)
-            min_dist = np.minimum(min_dist, new_d)
-            min_dist[chosen_list] = 0.0
-            min_dist[ind] = 0.0
-
-        chosen.add(ind)
-        chosen_list.append(ind)
-
-    pot_sum = float(np.sum(min_dist ** 2)) if min_dist is not None else 0.0
-    return chosen_list, pot_sum
-
-
-def _kmeanspp_dense(Phi, n):
-    """Seeding k-means++ euclideo su matrice proiettata densa Phi in R^{m x p}."""
-    Phi64 = np.asarray(Phi, dtype=np.float64)
-    m = Phi64.shape[0]
-    n = min(n, m)
-    norms_sq = np.sum(Phi64 ** 2, axis=1)
-
-    chosen = set()
-    chosen_list = []
-    min_dist_sq = None
-
-    for step in range(n):
-        if step == 0:
-            ind = int(np.argmax(norms_sq))
-            dist_sq = np.clip(norms_sq + norms_sq[ind] - 2.0 * (Phi64 @ Phi64[ind]), a_min=0.0, a_max=None)
-            min_dist_sq = dist_sq
-            min_dist_sq[ind] = 0.0
-        else:
-            d2 = min_dist_sq.copy()
-            d2[chosen_list] = 0.0
-            s_d2 = float(np.sum(d2))
-            if s_d2 > 0.0:
-                ind = int(np.random.choice(m, p=d2 / s_d2))
-            else:
-                avail = [i for i in range(m) if i not in chosen]
-                ind = int(np.random.choice(avail))
-
-            new_d2 = np.clip(norms_sq + norms_sq[ind] - 2.0 * (Phi64 @ Phi64[ind]), a_min=0.0, a_max=None)
-            min_dist_sq = np.minimum(min_dist_sq, new_d2)
-            min_dist_sq[chosen_list] = 0.0
-            min_dist_sq[ind] = 0.0
-
-        chosen.add(ind)
-        chosen_list.append(ind)
-
-    pot_sum = float(np.sum(min_dist_sq)) if min_dist_sq is not None else 0.0
-    return chosen_list, pot_sum
+from badge_common.base_strategy import UnifiedBadgeBase
+from badge_common.kmeans_pp import kmeanspp_dense, kmeanspp_kronecker
 
 
 def _matrix_free_randomized_pca(res_probs_np, embs_np, proj_dim, device, oversampling=20, n_power_iter=1, batch_size=512):
@@ -187,7 +69,6 @@ def _matrix_free_randomized_pca(res_probs_np, embs_np, proj_dim, device, oversam
                 e = min(s + batch_size, m)
                 Pb = P_t[s:e]
                 Zb = Z_t[s:e]
-                # (b, K) @ (K, d*r) -> (b, d, r), poi contrazione su d -> (b, r)
                 T = (Pb @ Omega_flat).view(e - s, d_emb, r_cur)
                 Y_out[s:e] = torch.einsum('bd,bdr->br', Zb, T) - mu_shift
             return Y_out
@@ -202,7 +83,6 @@ def _matrix_free_randomized_pca(res_probs_np, embs_np, proj_dim, device, oversam
                 Qb = Q_mr[s:e]
                 Pb = P_t[s:e]
                 Zb = Z_t[s:e]
-                # (b, r, K) -> (r*K, b) @ (b, d) -> (r, K, d)
                 QP = (Qb.unsqueeze(2) * Pb.unsqueeze(1)).reshape(e - s, r_cur * k_cls)
                 B_out += (QP.T @ Zb).view(r_cur, k_cls, d_emb)
             B_out -= q_sum[:, None, None] * mu.unsqueeze(0)
@@ -224,7 +104,6 @@ def _matrix_free_randomized_pca(res_probs_np, embs_np, proj_dim, device, oversam
         U_tilde, S, Vh = torch.linalg.svd(B_flat, full_matrices=False)
 
         # Coordinate centrate nel sottospazio principale + ripristino media proiettata
-        # (preserva esattamente le distanze euclidee e mantiene il significato della norma dall'origine)
         U_p = U_tilde[:, :p]
         S_p = S[:p]
         Vh_p = Vh[:p, :]
@@ -283,40 +162,12 @@ def _distance_fidelity_metrics(exact_factors, approx_mode, approx_data, n_pairs=
     return corr, rel_err
 
 
-class Cifar100BadgeBase(Strategy):
+class Cifar100BadgeBase(UnifiedBadgeBase):
     """Classe base strumentata per esperimenti di riduzione dimensionale su BADGE (K=100 o K=10)."""
 
     def __init__(self, X_train, Y, idxs_lb, net, train_handler, args, X_eval_tensor=None, train_mode='cold'):
-        super().__init__(X_train, Y, idxs_lb, net, train_handler, args)
-        if train_mode not in ('cold', 'warm'):
-            raise ValueError(f"train_mode deve essere 'cold' o 'warm', ricevuto {train_mode}")
-        self.train_mode = train_mode
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self.n_classes = int(len(np.unique(self.Y.numpy() if isinstance(self.Y, torch.Tensor) else self.Y)))
-        self._init_net_template = deepcopy(net)
-        self.X_eval_tensor = X_eval_tensor
-        self.clf = None
-        self.last_query_stats = {}
+        super().__init__(X_train, Y, idxs_lb, net, train_handler, args, X_eval_tensor=X_eval_tensor, train_mode=train_mode)
         self.last_pca_spectrum = None
-
-    def _train_one_epoch(self, loader_tr, optimizer):
-        self.clf.train()
-        correct = 0.0
-        total_loss = 0.0
-        n_samples = len(loader_tr.dataset)
-        for x, y, _ in loader_tr:
-            x = x.to(self.device)
-            y = y.to(self.device)
-            optimizer.zero_grad()
-            out, _ = self.clf(x)
-            loss = F.cross_entropy(out, y)
-            correct += torch.sum((torch.max(out, 1)[1] == y).float()).item()
-            total_loss += loss.item() * len(y)
-            loss.backward()
-            for p in filter(lambda p: p.grad is not None, self.clf.parameters()):
-                p.grad.data.clamp_(min=-0.1, max=0.1)
-            optimizer.step()
-        return correct / max(n_samples, 1), total_loss / max(n_samples, 1)
 
     def train_round(
         self,
@@ -328,124 +179,16 @@ class Cifar100BadgeBase(Strategy):
         warm_lr_factor=0.5,
         verbose=False,
     ):
-        is_warm = (self.train_mode == 'warm' and round_idx > 0 and self.clf is not None)
-        if not is_warm:
-            self.clf = deepcopy(self._init_net_template).apply(_full_weight_reset).to(self.device)
-            lr_eff = float(self.args['lr'])
-            min_ep = 1
-            max_ep = int(max_epochs)
-        else:
-            lr_eff = float(self.args['lr']) * float(warm_lr_factor)
-            min_ep = int(min_epochs_warm)
-            max_ep = int(max_epochs_warm)
-
-        optimizer = optim.Adam(self.clf.parameters(), lr=lr_eff, weight_decay=0)
-        idxs_train = np.arange(self.n_pool)[self.idxs_lb]
-        y_np = self.Y.numpy() if isinstance(self.Y, torch.Tensor) else np.asarray(self.Y)
-        ds_tr = self.handler(
-            self.X[idxs_train],
-            torch.as_tensor(y_np[idxs_train]).long(),
-            transform=self.args['transform'],
+        return super().train_round(
+            round_idx=round_idx,
+            max_epochs=max_epochs,
+            min_epochs_warm=min_epochs_warm,
+            max_epochs_warm=max_epochs_warm,
+            patience=patience,
+            patience_min_acc=0.75,
+            warm_lr_factor=warm_lr_factor,
+            verbose=verbose,
         )
-        loader_tr = DataLoader(ds_tr, shuffle=True, **self.args['loader_tr_args'])
-
-        best_acc = 0.0
-        attempts = 0
-        epoch = 0
-        acc_current = 0.0
-        loss_current = 0.0
-
-        while True:
-            epoch += 1
-            acc_current, loss_current = self._train_one_epoch(loader_tr, optimizer)
-            if acc_current > best_acc + 1e-4:
-                best_acc = acc_current
-                attempts = 0
-            else:
-                attempts += 1
-
-            if verbose:
-                print(f"ep={epoch} att={attempts} tr_acc={acc_current:.4f}", flush=True)
-
-            if epoch < min_ep:
-                if max_ep > 0 and epoch >= max_ep:
-                    break
-                continue
-
-            if acc_current >= 0.99:
-                break
-            if patience > 0 and attempts >= patience and acc_current >= 0.75:
-                break
-            if max_ep > 0 and epoch >= max_ep:
-                break
-
-        return epoch, float(acc_current), float(loss_current)
-
-    def predict_logits_tensor(self, X_tensor, Y_tensor):
-        ds = FastEvalTensorDataset(X_tensor, torch.as_tensor(Y_tensor).long())
-        loader_te = DataLoader(ds, shuffle=False, **self.args['loader_te_args'])
-        self.clf.eval()
-        logits = torch.zeros([len(Y_tensor), self.n_classes])
-        with torch.no_grad():
-            for x, _, idxs in loader_te:
-                x = x.to(self.device)
-                out, _ = self.clf(x)
-                logits[idxs] = out.detach().cpu()
-        return logits
-
-    def get_embedding(self, X, Y, return_probs=False, precomputed_tensor=None):
-        if precomputed_tensor is not None:
-            ds = FastEvalTensorDataset(precomputed_tensor, torch.as_tensor(Y).long())
-        else:
-            ds = self.handler(X, Y, transform=self.args['transformTest'])
-        loader_te = DataLoader(ds, shuffle=False, **self.args['loader_te_args'])
-        self.clf.eval()
-        embedding = torch.zeros([len(Y), self.clf.get_embedding_dim()])
-        probs = torch.zeros([len(Y), self.n_classes]) if return_probs else None
-        with torch.no_grad():
-            for x, _, idxs in loader_te:
-                x = x.to(self.device)
-                out, e1 = self.clf(x)
-                embedding[idxs] = e1.detach().cpu()
-                if return_probs:
-                    probs[idxs] = F.softmax(out, dim=1).detach().cpu()
-        if return_probs:
-            return embedding, probs
-        return embedding
-
-    def _extract_factors(self):
-        idxs_unlabeled = np.arange(self.n_pool)[~self.idxs_lb]
-        y_np = self.Y.numpy() if isinstance(self.Y, torch.Tensor) else np.asarray(self.Y)
-        x_eval_sub = self.X_eval_tensor[idxs_unlabeled] if self.X_eval_tensor is not None else None
-
-        embs_t, probs_t = self.get_embedding(
-            self.X[idxs_unlabeled] if x_eval_sub is None else None,
-            y_np[idxs_unlabeled],
-            return_probs=True,
-            precomputed_tensor=x_eval_sub,
-        )
-        embs = embs_t.numpy().astype(np.float64)
-        raw_probs = probs_t.numpy().astype(np.float64)
-        m = len(idxs_unlabeled)
-
-        pred_labels = np.argmax(raw_probs, axis=-1)
-        res_probs = -1.0 * raw_probs.copy()
-        res_probs[np.arange(m), pred_labels] += 1.0
-
-        emb_norms_sq = np.sum(embs ** 2, axis=-1)
-        prob_norms_sq = np.sum(res_probs ** 2, axis=-1)
-        grad_norms = np.sqrt(np.maximum(prob_norms_sq * emb_norms_sq, 0.0))
-
-        return {
-            'idxs_unlabeled': idxs_unlabeled,
-            'embs': embs,
-            'raw_probs': raw_probs,
-            'pred_labels': pred_labels,
-            'res_probs': res_probs,
-            'emb_norms_sq': emb_norms_sq,
-            'prob_norms_sq': prob_norms_sq,
-            'grad_norms': grad_norms,
-        }
 
     def _finalize_stats(
         self,
@@ -460,27 +203,7 @@ class Cifar100BadgeBase(Strategy):
         effective_dim=0,
         pot_sum=0.0,
     ):
-        sel = np.asarray(chosen_list, dtype=int)
-        k = len(sel)
-        idxs_unlabeled = factors['idxs_unlabeled']
-        raw_probs = factors['raw_probs']
-        pred_labels = factors['pred_labels']
-        grad_norms = factors['grad_norms']
-
-        conf = np.max(raw_probs, axis=-1)
-        ent = -np.sum(raw_probs * np.log(np.clip(raw_probs, 1e-12, 1.0)), axis=-1)
-
-        y_np = self.Y.numpy() if isinstance(self.Y, torch.Tensor) else np.asarray(self.Y)
-        true_y_sel = y_np[idxs_unlabeled[sel]]
-        pred_y_sel = pred_labels[sel]
-
-        counts = np.bincount(true_y_sel, minlength=self.n_classes)
-        p_cls = counts[counts > 0] / float(k)
-        class_balance = float(-np.sum(p_cls * np.log(p_cls)) / np.log(self.n_classes)) if self.n_classes > 1 else 1.0
-
-        gn_sel = float(np.mean(grad_norms[sel]))
-        gn_pool = float(np.mean(grad_norms))
-        self.last_query_stats = {
+        extra = {
             'effective_dim': int(effective_dim),
             'embed_time_s': round(float(embed_time_s), 4),
             'proj_time_s': round(float(proj_time_s), 4),
@@ -488,17 +211,17 @@ class Cifar100BadgeBase(Strategy):
             'dist_corr_spearman': float(dist_corr),
             'dist_rel_error': float(dist_rel_err),
             'pca_explained_var_ratio': float(pca_evr) if not np.isnan(pca_evr) else np.nan,
-            'grad_norm_sel_mean': gn_sel,
-            'grad_norm_pool_mean': gn_pool,
-            'uncertainty_gain_ratio': float(gn_sel / max(gn_pool, 1e-12)),
-            'conf_sel_mean': float(np.mean(conf[sel])),
-            'entropy_sel_mean': float(np.mean(ent[sel])),
-            'query_error_rate': float(np.mean(pred_y_sel != true_y_sel)),
-            'batch_unique_classes': int(np.sum(counts > 0)),
-            'batch_class_coverage_pct': float(100.0 * np.sum(counts > 0) / float(self.n_classes)),
-            'batch_class_balance': class_balance,
-            'potential_sum': float(pot_sum),
         }
+        self._compute_batch_stats(
+            factors,
+            chosen_list,
+            include_angular=False,
+            include_pool_uncertainty=False,
+            include_coverage_pct=True,
+            potential_key='potential_sum',
+            potential_val=pot_sum,
+            extra_stats=extra,
+        )
 
 
 class ExactBadgeSampler(Cifar100BadgeBase):
@@ -506,11 +229,11 @@ class ExactBadgeSampler(Cifar100BadgeBase):
 
     def query(self, n):
         t0 = time.time()
-        factors = self._extract_factors()
+        factors = self._extract_unlabeled_factors(compute_unit_dirs=False)
         t_emb = time.time() - t0
 
         t_km0 = time.time()
-        chosen_list, pot_sum = _kmeanspp_kronecker(
+        chosen_list, pot_sum = kmeanspp_kronecker(
             factors['res_probs'], factors['prob_norms_sq'],
             factors['embs'], factors['emb_norms_sq'], n,
         )
@@ -541,7 +264,7 @@ class TopMBadgeSampler(Cifar100BadgeBase):
 
     def query(self, n):
         t0 = time.time()
-        factors = self._extract_factors()
+        factors = self._extract_unlabeled_factors(compute_unit_dirs=False)
         t_emb = time.time() - t0
 
         tp0 = time.time()
@@ -552,7 +275,6 @@ class TopMBadgeSampler(Cifar100BadgeBase):
         if self.top_m >= self.n_classes:
             res_probs_m = res_probs_full
         else:
-            # Seleziona in O(m*K) gli indici delle top-m classi piu' probabili per riga
             top_idx = np.argpartition(raw_probs, -self.top_m, axis=1)[:, -self.top_m:]
             res_probs_m = np.zeros_like(res_probs_full)
             row_idx = np.arange(m_pts)[:, None]
@@ -562,7 +284,7 @@ class TopMBadgeSampler(Cifar100BadgeBase):
         t_proj = time.time() - tp0
 
         t_km0 = time.time()
-        chosen_list, pot_sum = _kmeanspp_kronecker(
+        chosen_list, pot_sum = kmeanspp_kronecker(
             res_probs_m, prob_norms_sq_m,
             factors['embs'], factors['emb_norms_sq'], n,
         )
@@ -599,7 +321,7 @@ class PCABadgeSampler(Cifar100BadgeBase):
 
     def query(self, n):
         t0 = time.time()
-        factors = self._extract_factors()
+        factors = self._extract_unlabeled_factors(compute_unit_dirs=False)
         t_emb = time.time() - t0
 
         tp0 = time.time()
@@ -612,7 +334,7 @@ class PCABadgeSampler(Cifar100BadgeBase):
         t_proj = time.time() - tp0
 
         t_km0 = time.time()
-        chosen_list, pot_sum = _kmeanspp_dense(Phi_pca, n)
+        chosen_list, pot_sum = kmeanspp_dense(Phi_pca, n)
         t_km = time.time() - t_km0
 
         dist_corr, dist_rel_err = _distance_fidelity_metrics(
@@ -645,7 +367,6 @@ def run_scalability_benchmark(
     rng = np.random.RandomState(seed)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    # Genera probabilita' realistiche (softmax piccata) ed embedding ReLU non negativi
     logits = rng.randn(n_unlabeled, n_classes).astype(np.float32) * 2.5
     logits -= logits.max(axis=1, keepdims=True)
     probs = np.exp(logits)
@@ -666,7 +387,7 @@ def run_scalability_benchmark(
     full_dim = n_classes * emb_dim
     rows = []
 
-    # 1. BADGE Naive Esplicito (ICLR 2020): allocazione matrice m x (K*d) in float32 + estrapolazione esatta k-means++
+    # 1. BADGE Naive Esplicito (ICLR 2020): allocazione matrice m x (K*d) float32 + estrapolazione k-means++
     t0 = time.time()
     G_naive = np.empty((n_unlabeled, full_dim), dtype=np.float32)
     for c in range(n_classes):
@@ -699,7 +420,7 @@ def run_scalability_benchmark(
 
     # 2. BADGE Esatto Fattorizzato (Zhang et al. 2023)
     t_km0 = time.time()
-    _kmeanspp_kronecker(res_p, p_sq, embs64, z_sq, n_query)
+    kmeanspp_kronecker(res_p, p_sq, embs64, z_sq, n_query)
     t_km_exact = time.time() - t_km0
     factored_ram_mb = (res_p.nbytes + embs64.nbytes) / (1024.0 ** 2)
     rows.append({
@@ -725,7 +446,7 @@ def run_scalability_benchmark(
         t_p = time.time() - tp0
 
         tk0 = time.time()
-        _kmeanspp_kronecker(rp_m, psq_m, embs64, z_sq, n_query)
+        kmeanspp_kronecker(rp_m, psq_m, embs64, z_sq, n_query)
         t_k = time.time() - tk0
         corr, rerr = _distance_fidelity_metrics(factors, 'top_m', (rp_m, psq_m), seed=seed)
         rows.append({
@@ -747,7 +468,7 @@ def run_scalability_benchmark(
         t_p = time.time() - tp0
 
         tk0 = time.time()
-        _kmeanspp_dense(Phi_pca, n_query)
+        kmeanspp_dense(Phi_pca, n_query)
         t_k = time.time() - tk0
         corr, rerr = _distance_fidelity_metrics(factors, 'dense', Phi_pca, seed=seed)
         rows.append({

@@ -14,7 +14,6 @@ Percorsi di default ottimizzati per Kaggle (/kaggle/working/prog_ML):
 import argparse
 import csv
 import gc
-import json
 import os
 import sys
 import time
@@ -24,61 +23,24 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
-from PIL import Image
-from sklearn.metrics import confusion_matrix, precision_recall_fscore_support
+from sklearn.metrics import confusion_matrix
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import Dataset
-from torchvision import transforms
 
-from dataset import get_dataset, get_handler
-import resnet
-import vgg
+from badge_common.data_models import (
+    build_model,
+    default_data_path,
+    default_out_root,
+    evaluate_logits,
+    init_labeled_mask,
+    load_vision_dataset,
+    save_run_config,
+    set_coupled_seed,
+    validate_data_model,
+)
 from warmstart_aug_badge import WarmColdBadgeSampling
 
-_ON_KAGGLE = os.path.exists('/kaggle/working')
-_DEFAULT_DATA_PATH = '/tmp/badge_data' if _ON_KAGGLE else 'data'
-_DEFAULT_OUT_ROOT = '/kaggle/working/warmstart_results' if _ON_KAGGLE else 'warmstart_results'
-
-
-class _FastTrainTensorHandler(Dataset):
-    """Dataset in memoria quando aug=0 (nessuna conversione PIL durante le epoche)."""
-
-    def __init__(self, X, Y, transform=None):
-        self.X = X
-        self.Y = Y
-
-    def __getitem__(self, index):
-        return self.X[index], self.Y[index], index
-
-    def __len__(self):
-        return len(self.X)
-
-
-class _SafeGrayscaleHandler(Dataset):
-    """Handler sicuro per MNIST / FashionMNIST compatibile con ndarray e Tensor."""
-
-    def __init__(self, X, Y, transform=None):
-        self.X = X
-        self.Y = Y
-        self.transform = transform
-
-    def __getitem__(self, index):
-        x, y = self.X[index], self.Y[index]
-        if self.transform is not None:
-            arr = x if isinstance(x, np.ndarray) else x.numpy()
-            x = Image.fromarray(arr, mode='L')
-            x = self.transform(x)
-        return x, y, index
-
-    def __len__(self):
-        return len(self.X)
-
-
-def _precompute_eval_tensors(X, Y, raw_handler, eval_transform):
-    ds = raw_handler(X, Y, transform=eval_transform)
-    return torch.stack([ds[i][0] for i in range(len(ds))], dim=0)
+_DEFAULT_DATA_PATH = default_data_path()
+_DEFAULT_OUT_ROOT = default_out_root('warmstart_results')
 
 
 def build_parser():
@@ -114,9 +76,7 @@ def build_parser():
 
 def main():
     opts = build_parser().parse_args()
-
-    if opts.data in ('MNIST', 'FashionMNIST') and opts.model in ('resnet', 'vgg'):
-        raise ValueError(f"{opts.data} (1x28x28) richiede --model mlp o lin (resnet/vgg sono per RGB 3x32x32).")
+    validate_data_model(opts.data, opts.model)
 
     mode_str = 'Cold' if opts.train_mode == 'cold' else 'Warm'
     aug_str = 'Aug' if opts.aug == 1 else 'NoAug'
@@ -128,116 +88,20 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(opts.path, exist_ok=True)
 
-    effective_seed = (1000 + opts.rep) if opts.seed < 0 else opts.seed
-    if effective_seed > 0:
-        np.random.seed(effective_seed)
-        torch.manual_seed(effective_seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(effective_seed)
+    effective_seed = set_coupled_seed(opts.rep, opts.seed)
+    save_run_config(out_dir, opts, effective_seed, tag)
 
-    with open(os.path.join(out_dir, 'config.json'), 'w') as jf:
-        cfg_dump = vars(opts).copy()
-        cfg_dump['effective_seed'] = effective_seed
-        cfg_dump['resolved_tag'] = tag
-        json.dump(cfg_dump, jf, indent=2)
+    ds = load_vision_dataset(opts.data, opts.path, aug=opts.aug, num_workers=opts.num_workers)
+    args = ds['strategy_args']
+    args['lr'] = opts.lr
+    args['modelType'] = opts.model
 
-    nw = opts.num_workers
-    norm_stats = {
-        'MNIST': ((0.1307,), (0.3081,), 28, 64),
-        'FashionMNIST': ((0.1307,), (0.3081,), 28, 64),
-        'SVHN': ((0.4377, 0.4438, 0.4728), (0.1980, 0.2010, 0.1970), 32, 64),
-        'CIFAR10': ((0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616), 32, 128),
-    }
-    mean_v, std_v, img_sz, tr_bs = norm_stats[opts.data]
-
-    transform_test = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Normalize(mean_v, std_v),
-    ])
-    transform_aug = transforms.Compose([
-        transforms.RandomCrop(img_sz, padding=4),
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),
-        transforms.Normalize(mean_v, std_v),
-    ])
-
-    args = {
-        'transform': transform_aug if opts.aug == 1 else transform_test,
-        'transformTest': transform_test,
-        'loader_tr_args': {'batch_size': tr_bs, 'num_workers': nw},
-        'loader_te_args': {'batch_size': 1000, 'num_workers': 0},
-        'lr': opts.lr,
-        'modelType': opts.model,
-    }
-
-    X_tr_raw, Y_tr, X_te_raw, Y_te = get_dataset(opts.data, opts.path)
-    if not isinstance(X_tr_raw[0], np.ndarray):
-        X_tr_raw = X_tr_raw.numpy()
-    if isinstance(X_te_raw, torch.Tensor):
-        X_te_raw = X_te_raw.numpy()
-
-    raw_handler = _SafeGrayscaleHandler if opts.data in ('MNIST', 'FashionMNIST') else get_handler(opts.data)
-    n_classes = int(len(np.unique(Y_tr.numpy())))
-    dim = np.shape(X_tr_raw)[1:]
-
-    # Pre-calcola sempre i tensori normalizzati per test ed estrazione embedding BADGE (~20x più veloce)
-    X_tr_eval = _precompute_eval_tensors(X_tr_raw, Y_tr, raw_handler, transform_test)
-    X_te_eval = _precompute_eval_tensors(X_te_raw, Y_te, raw_handler, transform_test)
-
-    if opts.aug == 0:
-        X_train_input = X_tr_eval
-        train_handler = _FastTrainTensorHandler
-    else:
-        X_train_input = X_tr_raw
-        train_handler = raw_handler
-
-    class LinMod(nn.Module):
-        def __init__(self, in_dim):
-            super().__init__()
-            self.dim = int(np.prod(in_dim))
-            self.lm = nn.Linear(self.dim, n_classes)
-
-        def forward(self, x):
-            x = x.view(-1, self.dim)
-            return self.lm(x), x
-
-        def get_embedding_dim(self):
-            return self.dim
-
-    class MlpMod(nn.Module):
-        def __init__(self, in_dim, emb_size=128):
-            super().__init__()
-            self.embSize = emb_size
-            self.dim = int(np.prod(in_dim))
-            self.lm1 = nn.Linear(self.dim, emb_size)
-            self.linear = nn.Linear(emb_size, n_classes, bias=False)
-
-        def forward(self, x):
-            x = x.view(-1, self.dim)
-            emb = F.relu(self.lm1(x))
-            return self.linear(emb), emb
-
-        def get_embedding_dim(self):
-            return self.embSize
-
-    if opts.model == 'resnet':
-        net = resnet.ResNet18()
-    elif opts.model == 'vgg':
-        net = vgg.VGG('VGG16')
-    elif opts.model == 'mlp':
-        net = MlpMod(dim, emb_size=opts.nEmb)
-    else:
-        net = LinMod(dim)
-
-    n_pool = len(Y_tr)
-    idxs_lb = np.zeros(n_pool, dtype=bool)
-    idxs_tmp = np.arange(n_pool)
-    np.random.shuffle(idxs_tmp)
-    idxs_lb[idxs_tmp[:opts.nStart]] = True
+    net = build_model(opts.model, ds['in_dim'], ds['n_classes'], n_emb=opts.nEmb)
+    idxs_lb = init_labeled_mask(len(ds['Y_train']), opts.nStart)
 
     strategy = WarmColdBadgeSampling(
-        X_train_input, Y_tr, idxs_lb, net, train_handler, args,
-        X_eval_tensor=X_tr_eval, train_mode=opts.train_mode,
+        ds['X_train'], ds['Y_train'], idxs_lb, net, ds['train_handler'], args,
+        X_eval_tensor=ds['X_tr_eval'], train_mode=opts.train_mode,
     )
 
     num_round = int((opts.nEnd - opts.nStart) / opts.nQuery)
@@ -261,15 +125,6 @@ def main():
         'batch_unique_classes', 'batch_class_balance', 'kmeanspp_d2_sum',
     ]
 
-    def evaluate_test():
-        logits = strategy.predict_logits_tensor(X_te_eval, Y_te)
-        loss_val = float(F.cross_entropy(logits, Y_te.long()).item())
-        preds = logits.argmax(dim=1).numpy()
-        y_true = Y_te.numpy()
-        acc_val = float((preds == y_true).mean())
-        prec, rec, f1, _ = precision_recall_fscore_support(y_true, preds, average='macro', zero_division=0)
-        return acc_val, loss_val, float(prec), float(rec), float(f1), y_true, preds
-
     empty_q_stats = {
         'grad_norm_sel_mean': np.nan, 'grad_norm_pool_mean': np.nan, 'uncertainty_gain_ratio': np.nan,
         'entropy_sel_mean': np.nan, 'entropy_pool_mean': np.nan,
@@ -277,6 +132,27 @@ def main():
         'query_error_rate': np.nan, 'mean_pairwise_cosine_dist': np.nan, 'max_neighbor_cosine_sim': np.nan,
         'batch_unique_classes': np.nan, 'batch_class_balance': np.nan, 'kmeanspp_d2_sum': np.nan,
     }
+
+    def eval_test():
+        logits = strategy.predict_logits_tensor(ds['X_te_eval'], ds['Y_test'])
+        return evaluate_logits(logits, ds['Y_test'], ds['n_classes'])
+
+    def make_row(rd, tr_acc, tr_loss, ev, ep, cum_ep, tr_time, cum_tr_time, q_time, q_stats):
+        row = {
+            'tag': tag, 'train_mode': opts.train_mode, 'aug': opts.aug,
+            'data': opts.data, 'model': opts.model,
+            'nStart': opts.nStart, 'nQuery': opts.nQuery, 'nEmb': opts.nEmb,
+            'lr': opts.lr, 'warm_lr_factor': opts.warm_lr_factor, 'rep': opts.rep, 'seed': effective_seed,
+            'round': rd, 'n_labeled': int(idxs_lb.sum()), 'n_unlabeled': int((~idxs_lb).sum()),
+            'train_acc': round(tr_acc, 5), 'train_loss': round(tr_loss, 5),
+            'test_acc': ev['acc'], 'test_loss': ev['loss'], 'gen_gap': round(tr_acc - ev['acc'], 5),
+            'precision_macro': ev['precision_macro'], 'recall_macro': ev['recall_macro'], 'f1_macro': ev['f1_macro'],
+            'train_epochs': ep, 'cum_train_epochs': cum_ep,
+            'train_time_s': round(tr_time, 3), 'cum_train_time_s': round(cum_tr_time, 3),
+            'query_time_s': round(q_time, 3),
+        }
+        row.update(q_stats)
+        return row
 
     cum_epochs = 0
     cum_train_time = 0.0
@@ -300,28 +176,13 @@ def main():
         cum_epochs += ep
         cum_train_time += tr_time
 
-        te_acc, te_loss, prec, rec, f1, y_true, preds = evaluate_test()
+        ev = eval_test()
         print(
-            f"{int(idxs_lb.sum())}\ttesting accuracy {te_acc:.4f}\tf1 {f1:.4f}"
-            f"\tte_loss {te_loss:.4f}\tep {ep}\ttr_time {tr_time:.2f}s",
+            f"{int(idxs_lb.sum())}\ttesting accuracy {ev['acc']:.4f}\tf1 {ev['f1_macro']:.4f}"
+            f"\tte_loss {ev['loss']:.4f}\tep {ep}\ttr_time {tr_time:.2f}s",
             flush=True,
         )
-
-        row0 = {
-            'tag': tag, 'train_mode': opts.train_mode, 'aug': opts.aug,
-            'data': opts.data, 'model': opts.model,
-            'nStart': opts.nStart, 'nQuery': opts.nQuery, 'nEmb': opts.nEmb,
-            'lr': opts.lr, 'warm_lr_factor': opts.warm_lr_factor, 'rep': opts.rep, 'seed': effective_seed,
-            'round': 0, 'n_labeled': int(idxs_lb.sum()), 'n_unlabeled': int((~idxs_lb).sum()),
-            'train_acc': round(tr_acc, 5), 'train_loss': round(tr_loss, 5),
-            'test_acc': te_acc, 'test_loss': te_loss, 'gen_gap': round(tr_acc - te_acc, 5),
-            'precision_macro': prec, 'recall_macro': rec, 'f1_macro': f1,
-            'train_epochs': ep, 'cum_train_epochs': cum_epochs,
-            'train_time_s': round(tr_time, 3), 'cum_train_time_s': round(cum_train_time, 3),
-            'query_time_s': 0.0,
-        }
-        row0.update(empty_q_stats)
-        writer.writerow(row0)
+        writer.writerow(make_row(0, tr_acc, tr_loss, ev, ep, cum_epochs, tr_time, cum_train_time, 0.0, empty_q_stats))
         cf.flush()
 
         for rd in range(1, num_round + 1):
@@ -350,28 +211,13 @@ def main():
             cum_epochs += ep
             cum_train_time += tr_time
 
-            te_acc, te_loss, prec, rec, f1, y_true, preds = evaluate_test()
+            ev = eval_test()
             print(
-                f"{int(idxs_lb.sum())}\ttesting accuracy {te_acc:.4f}\tf1 {f1:.4f}"
-                f"\tte_loss {te_loss:.4f}\tep {ep}\ttr_time {tr_time:.2f}s\tq_time {q_time:.2f}s",
+                f"{int(idxs_lb.sum())}\ttesting accuracy {ev['acc']:.4f}\tf1 {ev['f1_macro']:.4f}"
+                f"\tte_loss {ev['loss']:.4f}\tep {ep}\ttr_time {tr_time:.2f}s\tq_time {q_time:.2f}s",
                 flush=True,
             )
-
-            row = {
-                'tag': tag, 'train_mode': opts.train_mode, 'aug': opts.aug,
-                'data': opts.data, 'model': opts.model,
-                'nStart': opts.nStart, 'nQuery': opts.nQuery, 'nEmb': opts.nEmb,
-                'lr': opts.lr, 'warm_lr_factor': opts.warm_lr_factor, 'rep': opts.rep, 'seed': effective_seed,
-                'round': rd, 'n_labeled': int(idxs_lb.sum()), 'n_unlabeled': int((~idxs_lb).sum()),
-                'train_acc': round(tr_acc, 5), 'train_loss': round(tr_loss, 5),
-                'test_acc': te_acc, 'test_loss': te_loss, 'gen_gap': round(tr_acc - te_acc, 5),
-                'precision_macro': prec, 'recall_macro': rec, 'f1_macro': f1,
-                'train_epochs': ep, 'cum_train_epochs': cum_epochs,
-                'train_time_s': round(tr_time, 3), 'cum_train_time_s': round(cum_train_time, 3),
-                'query_time_s': round(q_time, 3),
-            }
-            row.update(q_stats)
-            writer.writerow(row)
+            writer.writerow(make_row(rd, tr_acc, tr_loss, ev, ep, cum_epochs, tr_time, cum_train_time, q_time, q_stats))
             cf.flush()
 
             if int((~strategy.idxs_lb).sum()) < opts.nQuery:
@@ -379,7 +225,7 @@ def main():
             if opts.rounds > 0 and rd >= opts.rounds:
                 break
 
-    np.save(os.path.join(out_dir, 'confusion_matrix.npy'), confusion_matrix(y_true, preds))
+    np.save(os.path.join(out_dir, 'confusion_matrix.npy'), confusion_matrix(ev['y_true'], ev['preds']))
 
 
 if __name__ == '__main__':

@@ -14,7 +14,11 @@ Genera:
 import argparse
 import glob
 import os
-import shutil
+import sys
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import matplotlib
 matplotlib.use('Agg')
@@ -22,8 +26,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-_ON_KAGGLE = os.path.exists('/kaggle/working')
-_DEFAULT_RESULTS_DIR = '/kaggle/working/dimred_results' if _ON_KAGGLE else 'dimred_results'
+from badge_common.analysis_utils import (
+    ON_KAGGLE,
+    compute_aulc,
+    default_results_dir,
+    finalize_analysis_output,
+    load_experiment_metrics,
+    plot_mean_se_band,
+    save_figure_both,
+    standard_error,
+)
+
+_DEFAULT_RESULTS_DIR = default_results_dir('dimred_results')
 
 
 def _sort_tags(sub_df):
@@ -69,14 +83,7 @@ def _styles_for_tags(ordered_tags, sub_df):
     return styles
 
 
-def _save_both(fig, figs_dir, stem):
-    fig.savefig(os.path.join(figs_dir, f"{stem}.pdf"), bbox_inches='tight')
-    fig.savefig(os.path.join(figs_dir, f"{stem}.png"), dpi=160, bbox_inches='tight')
-    plt.close(fig)
-
-
 def build_summary(df):
-    trapz_fn = getattr(np, 'trapezoid', getattr(np, 'trapz', None))
     rep_rows = []
     grp_cols = ['data', 'nQuery', 'tag', 'method', 'param_val', 'rep']
 
@@ -86,8 +93,6 @@ def build_summary(df):
         x = g['n_labeled'].values
         y1 = g['top1_acc'].values
         y5 = g['top5_acc'].values
-        aulc1 = float(trapz_fn(y1, x) / (x[-1] - x[0])) if len(x) > 1 and x[-1] > x[0] else float(y1[-1])
-        aulc5 = float(trapz_fn(y5, x) / (x[-1] - x[0])) if len(x) > 1 and x[-1] > x[0] else float(y5[-1])
         gq = g[g['round'] > 0]
 
         rep_rows.append({
@@ -102,8 +107,8 @@ def build_summary(df):
             'final_top5': float(y5[-1]),
             'final_f1': float(g['f1_macro'].iloc[-1]),
             'final_loss': float(g['test_loss'].iloc[-1]),
-            'AULC_top1': aulc1,
-            'AULC_top5': aulc5,
+            'AULC_top1': compute_aulc(x, y1),
+            'AULC_top5': compute_aulc(x, y5),
             'query_time_s': float(gq['query_time_s'].mean()) if len(gq) else 0.0,
             'embed_time_s': float(gq['embed_time_s'].mean()) if len(gq) else 0.0,
             'proj_time_s': float(gq['proj_time_s'].mean()) if len(gq) else 0.0,
@@ -117,10 +122,6 @@ def build_summary(df):
         })
 
     rep_df = pd.DataFrame(rep_rows)
-
-    def _se(s):
-        return float(s.std(ddof=1) / np.sqrt(len(s))) if len(s) > 1 else 0.0
-
     m_ord = {'exact': 0, 'top_m': 1, 'pca': 2}
     agg_rows = []
     for (data, nq, tag, method, pval), g in rep_df.groupby(['data', 'nQuery', 'tag', 'method', 'param_val']):
@@ -134,15 +135,15 @@ def build_summary(df):
             'effective_dim': int(g['effective_dim'].iloc[0]),
             'reps': int(len(g)),
             'final_top1_mean': float(g['final_top1'].mean()),
-            'final_top1_se': _se(g['final_top1']),
+            'final_top1_se': standard_error(g['final_top1']),
             'final_top5_mean': float(g['final_top5'].mean()),
-            'final_top5_se': _se(g['final_top5']),
+            'final_top5_se': standard_error(g['final_top5']),
             'final_f1_mean': float(g['final_f1'].mean()),
             'AULC_top1_mean': float(g['AULC_top1'].mean()),
-            'AULC_top1_se': _se(g['AULC_top1']),
+            'AULC_top1_se': standard_error(g['AULC_top1']),
             'AULC_top5_mean': float(g['AULC_top5'].mean()),
             'query_time_s': float(g['query_time_s'].mean()),
-            'query_time_se': _se(g['query_time_s']),
+            'query_time_se': standard_error(g['query_time_s']),
             'proj_time_s': float(g['proj_time_s'].mean()),
             'kmeans_time_s': float(g['kmeans_time_s'].mean()),
             'dist_spearman': float(g['dist_spearman'].mean()),
@@ -153,8 +154,7 @@ def build_summary(df):
             'query_err_mean': float(g['query_err'].mean()),
         })
 
-    summary = pd.DataFrame(agg_rows).sort_values(['data', 'nQuery', '_m_rank', 'param_val']).drop(columns=['_m_rank'])
-    return rep_df, summary
+    return pd.DataFrame(agg_rows).sort_values(['data', 'nQuery', '_m_rank', 'param_val']).drop(columns=['_m_rank'])
 
 
 def build_delta_vs_exact(summary):
@@ -193,27 +193,10 @@ def generate_plots(df, summary, results_dir, figs_dir):
         n_cls = int(g_df['n_classes'].iloc[0])
 
         def _plot_curve(ax, col, ylab, ttl, only_query=False):
-            src = g_df[g_df['round'] > 0] if only_query else g_df
-            for t in ordered:
-                st = styles[t]
-                gt = src[src['tag'] == t]
-                if len(gt) == 0:
-                    continue
-                s = gt.groupby('n_labeled')[col].agg(['mean', 'std', 'count']).reset_index()
-                se = s['std'].fillna(0.0) / np.sqrt(s['count'])
-                ax.plot(
-                    s['n_labeled'], s['mean'],
-                    color=st['color'], linestyle=st['linestyle'], marker=st['marker'],
-                    markersize=4.5, linewidth=st['linewidth'], zorder=st['zorder'], label=st['label'],
-                )
-                ax.fill_between(
-                    s['n_labeled'], s['mean'] - se, s['mean'] + se,
-                    color=st['color'], alpha=0.14, zorder=st['zorder'] - 1,
-                )
-            ax.set_title(ttl)
-            ax.set_xlabel('# Etichette acquisite')
-            ax.set_ylabel(ylab)
-            ax.grid(True, linestyle='--', alpha=0.5)
+            plot_mean_se_band(
+                ax, g_df, col, ordered, styles, ylab, ttl,
+                only_query_rounds=only_query, fill_alpha=0.14,
+            )
 
         # --- GRAFICO 1: Learning Curves (Top-1, Top-5, Macro-F1) ---
         fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.2))
@@ -223,7 +206,7 @@ def generate_plots(df, summary, results_dir, figs_dir):
         axes[0].legend(fontsize=8.5)
         fig.suptitle(f"Riduzione Dimensionale BADGE su {data} (K={n_cls}, nQuery={nq})", fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"1_learning_curves_{suffix}")
+        save_figure_both(fig, figs_dir, f"1_learning_curves_{suffix}")
 
         # --- GRAFICO 2: Differenze Delta vs BADGE_Exact ---
         fig, axes = plt.subplots(1, 2, figsize=(14, 5.2))
@@ -267,13 +250,12 @@ def generate_plots(df, summary, results_dir, figs_dir):
             axes[1].legend(fontsize=8.5)
 
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"2_delta_vs_exact_{suffix}")
+        save_figure_both(fig, figs_dir, f"2_delta_vs_exact_{suffix}")
 
         # --- GRAFICO 3: Varianza Spiegata PCA + Fedelta' delle Distanze ---
         fig, axes = plt.subplots(1, 2, figsize=(14, 5.2))
         spec_files = sorted(glob.glob(os.path.join(results_dir, f"{data}_*PCA*_rep*", 'variance_spectrum.npy')))
         if spec_files:
-            # Prende lo spettro piu' lungo (es. PCA_256) e media sui round/repliche
             loaded = [np.load(f) for f in spec_files]
             max_cols = max(a.shape[1] for a in loaded)
             longest = [a for a in loaded if a.shape[1] == max_cols]
@@ -313,13 +295,12 @@ def generate_plots(df, summary, results_dir, figs_dir):
         axes[1].legend(fontsize=8.5)
 
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"3_intrinsic_dim_and_fidelity_{suffix}")
+        save_figure_both(fig, figs_dir, f"3_intrinsic_dim_and_fidelity_{suffix}")
 
         # --- GRAFICO 4: Scalabilita' Computazionale (Tempi Query & Benchmark RAM) ---
         ncols_4 = 3 if bm_df is not None else 2
         fig, axes = plt.subplots(1, ncols_4, figsize=(6 * ncols_4, 5.2))
 
-        # Pannello 1: Scomposizione tempi reali di query (Proiezione + k-means++)
         axes[0].bar(x_p, g_sum_ord['proj_time_s'], color='#ff7f0e', edgecolor='black', label='Proiezione / Sparsificazione')
         axes[0].bar(x_p, g_sum_ord['kmeans_time_s'], bottom=g_sum_ord['proj_time_s'],
                     color='#1f77b4', edgecolor='black', label='k-means++')
@@ -330,7 +311,6 @@ def generate_plots(df, summary, results_dir, figs_dir):
         axes[0].grid(True, axis='y', linestyle='--', alpha=0.5)
         axes[0].legend(fontsize=8.5)
 
-        # Pannello 2 (se presente): Micro-benchmark vs BADGE Naive Esplicito 2020
         ax_tradeoff = axes[1]
         if bm_df is not None:
             xb = np.arange(len(bm_df))
@@ -352,7 +332,6 @@ def generate_plots(df, summary, results_dir, figs_dir):
                 )
             ax_tradeoff = axes[2]
 
-        # Ultimo pannello: Trade-off Tempo Query vs AULC Top-1
         for _, r in g_sum_ord.iterrows():
             st = styles[r['tag']]
             ax_tradeoff.errorbar(
@@ -372,7 +351,7 @@ def generate_plots(df, summary, results_dir, figs_dir):
 
         fig.suptitle(f"Scalabilit\u00e0 Computazionale e RAM su {data} (K={n_cls})", fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"4_scalability_time_ram_{suffix}")
+        save_figure_both(fig, figs_dir, f"4_scalability_time_ram_{suffix}")
 
         # --- GRAFICO 5: Copertura delle 100 Classi e Qualita' del Batch ---
         fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.2))
@@ -382,23 +361,17 @@ def generate_plots(df, summary, results_dir, figs_dir):
         axes[0].legend(fontsize=8.5)
         fig.suptitle(f"Qualit\u00e0 e Copertura del Batch Selezionato su {data} (K={n_cls})", fontsize=13.5)
         fig.tight_layout()
-        _save_both(fig, figs_dir, f"5_class_coverage_and_batch_{suffix}")
+        save_figure_both(fig, figs_dir, f"5_class_coverage_and_batch_{suffix}")
 
 
 def main():
     p = argparse.ArgumentParser(description='Analisi Riduzione Dimensionale BADGE su CIFAR-100')
     p.add_argument('--results_dir', type=str, default=_DEFAULT_RESULTS_DIR)
-    p.add_argument('--make_zip', type=int, default=1 if _ON_KAGGLE else 0)
+    p.add_argument('--make_zip', type=int, default=1 if ON_KAGGLE else 0)
     opts = p.parse_args()
 
-    csv_files = sorted(glob.glob(os.path.join(opts.results_dir, '*', 'metrics.csv')))
-    if not csv_files:
-        raise FileNotFoundError(f"Nessun file metrics.csv trovato in {opts.results_dir}/*/")
-
-    df = pd.concat([pd.read_csv(f) for f in csv_files], ignore_index=True)
-    df.to_csv(os.path.join(opts.results_dir, 'all_metrics.csv'), index=False)
-
-    _, summary = build_summary(df)
+    df = load_experiment_metrics(opts.results_dir)
+    summary = build_summary(df)
     summary.to_csv(os.path.join(opts.results_dir, 'summary_table.csv'), index=False)
 
     delta_df = build_delta_vs_exact(summary)
@@ -411,16 +384,7 @@ def main():
     os.makedirs(figs_dir, exist_ok=True)
     generate_plots(df, summary, opts.results_dir, figs_dir)
 
-    generated = sorted(glob.glob(os.path.join(figs_dir, '*.pdf')))
-    print(f"\nGenerati {len(generated)} grafici (in PDF + PNG) in: {figs_dir}")
-    for g in generated:
-        print(" -", os.path.basename(g))
-
-    if opts.make_zip:
-        parent = os.path.dirname(os.path.abspath(opts.results_dir))
-        zip_base = os.path.join(parent, os.path.basename(os.path.abspath(opts.results_dir)) + '_all')
-        zip_path = shutil.make_archive(zip_base, 'zip', opts.results_dir)
-        print("Archivio ZIP pronto per il download:", zip_path)
+    finalize_analysis_output(opts.results_dir, figs_dir, make_zip=opts.make_zip)
 
 
 if __name__ == '__main__':
