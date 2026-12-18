@@ -14,6 +14,21 @@ Data una matrice di dati $G \in \mathbb{R}^{m \times D}$ ($m$ campioni, $D$ dime
 3. **Proiettare sulle prime $p$ componenti principali**:
    $$\Phi_{\text{centrata}} = \tilde{G}\,V_p = U_p\,\Sigma_p \in \mathbb{R}^{m \times p}.$$
 
+### Approfondimento: cosa sono le "direzioni normalizzate" in $U$ e come si ottengono?
+Per fissare bene l'intuizione, conviene distinguere gli spazi in cui vivono $V$ e $U$:
+- **$V \in \mathbb{R}^{D \times r}$** vive nello **spazio delle feature** ($\mathbb{R}^{12.800}$): ogni colonna $v_j$ è un asse principale di lunghezza unitaria ($\|v_j\|_2 = 1$).
+- **$U \in \mathbb{R}^{m \times r}$** vive nello **spazio dei campioni** ($\mathbb{R}^{48.000}$): ogni colonna $u_j$ contiene **un numero per ciascuna delle $48.000$ immagini**.
+
+Quando proiettiamo tutti i campioni sul $j$-esimo asse principale $v_j$, otteniamo il vettore delle loro **coordinate PCA** lungo quell'asse: $\phi_j = \tilde{G}\,v_j \in \mathbb{R}^{m}$, la cui lunghezza euclidea è proprio il valore singolare $\sigma_j = \|\phi_j\|_2$. La $j$-esima colonna di $U$ è semplicemente **quel vettore di coordinate diviso per la sua norma**:
+$$u_j = \frac{\phi_j}{\|\phi_j\|_2} = \frac{\tilde{G}\,v_j}{\sigma_j} \qquad \Longrightarrow \qquad \|u_j\|_2 = 1 \quad \text{e} \quad u_j \perp u_k \;\; (j \neq k).$$
+In parole semplici, $u_j$ cattura il **profilo relativo** dei campioni lungo l'asse $j$ (quali immagini stanno "a destra", "al centro" o "a sinistra"), spogliato della scala reale perché normalizzato a norma `1`; moltiplicandolo poi per $\sigma_j$ ($\phi_j = \sigma_j\,u_j$) si ripristina la scala reale ottenendo le vere coordinate PCA.
+
+**Come si ottengono in pratica?**
+- **Nella SVD classica:** le colonne di $U$ sono gli autovettori ortonormali della matrice di Gram $\tilde{G}\tilde{G}^T \in \mathbb{R}^{m \times m}$ (oppure si ricavano come $u_j = \frac{1}{\sigma_j}\tilde{G}v_j$ dopo aver trovato $v_j$). Su CIFAR-100 però $\tilde{G}\tilde{G}^T$ sarebbe $48.000 \times 48.000$ (~9 GB!), quindi impraticabile.
+- **Nel nostro approccio Matrix-Free (Step 2–5 sotto):** calcoliamo prima la base ortonormale $Q \in \mathbb{R}^{48.000 \times 84}$ via QR di $Y = \tilde{G}\Omega$, poi facciamo la SVD della matrice minuscola $B = Q^T\tilde{G} \in \mathbb{R}^{84 \times 12.800}$ ricavando $\tilde{U} \in \mathbb{R}^{84 \times 84}$, e infine ricostruiamo le vere colonne normalizzate di $U$ semplicemente con il prodotto:
+  $$U_p = Q\,\tilde{U}_p \in \mathbb{R}^{48.000 \times 64}$$
+  (automaticamente ortonormali perché sia $Q$ che $\tilde{U}_p$ lo sono), moltiplicato infine per $S_p$ in `Phi_centered = (Q @ U_p) * S_p.unsqueeze(0)`.
+
 ### Perché non possiamo fare la PCA classica su BADGE + CIFAR-100?
 Nel nostro caso, per CIFAR-100 con ResNet-18 CIFAR-slim:
 - $m = 48.000$ immagini non etichettate (al Round 1);
